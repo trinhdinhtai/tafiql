@@ -364,3 +364,24 @@ async fn connecting_without_a_password_says_the_password_is_missing() {
         result.err()
     );
 }
+
+#[tokio::test]
+#[ignore = "needs Docker (testcontainers)"]
+async fn a_result_names_each_column_type() {
+    let (_pg, profile) = start_postgres().await;
+    let conn = PgConnection::connect(&profile, Some("postgres"))
+        .await
+        .unwrap();
+
+    let result = conn
+        .run(
+            "SELECT 1 AS id, 'Ada' AS name, true AS ok, 2.5::numeric AS price, now() AS at",
+            10,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        result.column_types,
+        ["int4", "text", "bool", "numeric", "timestamptz"]
+    );
+}

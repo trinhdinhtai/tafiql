@@ -23,6 +23,9 @@ pub const DEFAULT_ROW_CAP: usize = 1000;
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct QueryResult {
     pub columns: Vec<String>,
+    /// The PostgreSQL type name of each column (`int4`, `text`, ...), in
+    /// the same order as `columns`.
+    pub column_types: Vec<String>,
     pub rows: Vec<Vec<Option<String>>>,
     /// More rows existed beyond the row cap; only the first ones are here.
     pub truncated: bool,
@@ -182,6 +185,11 @@ impl PgConnection {
         // Preparing first proves the text is exactly one statement and
         // yields its columns without running it.
         let statement = client.prepare(sql).await.map_err(|e| query_error(e, 0))?;
+        let column_types: Vec<String> = statement
+            .columns()
+            .iter()
+            .map(|c| c.type_().name().to_string())
+            .collect();
         let columns: Vec<String> = statement
             .columns()
             .iter()
@@ -220,6 +228,7 @@ impl PgConnection {
                 .flatten();
             return Ok(QueryResult {
                 columns,
+                column_types,
                 rows,
                 truncated,
                 rows_affected,
@@ -248,6 +257,7 @@ impl PgConnection {
         let (rows, truncated) = capped_rows(&messages, row_cap);
         Ok(QueryResult {
             columns,
+            column_types,
             rows,
             truncated,
             rows_affected: None,
