@@ -341,3 +341,14 @@ async fn explicit_transaction_control_is_refused_so_runs_never_commit_user_work(
         assert_eq!(refused, QueryError::TransactionControl, "{sql}");
     }
 }
+
+#[tokio::test]
+#[ignore = "needs Docker (testcontainers)"]
+async fn connect_hands_back_a_database_agnostic_connection() {
+    let (_pg, profile) = start_postgres().await;
+    let conn: std::sync::Arc<dyn Connection> = tafiql_core::connect(&profile, Some("postgres"))
+        .await
+        .unwrap();
+    let result = conn.run("SELECT 42 AS answer", 10).await.unwrap();
+    assert_eq!(result.rows, [[Some("42".to_string())]]);
+}

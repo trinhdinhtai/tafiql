@@ -5,6 +5,8 @@
 //! from a tokio runtime: the app hosts one in the background (ADR 0002).
 
 use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::Mutex;
@@ -75,14 +77,23 @@ pub enum QueryError {
     ConnectionLost(String),
 }
 
-/// A live, authenticated session to a database.
+/// The future returned by [`Connection::run`].
+pub type RunFuture<'a> = Pin<Box<dyn Future<Output = Result<QueryResult, QueryError>> + Send + 'a>>;
+
+/// A live, authenticated session to a database. Object-safe, so the UI
+/// holds an `Arc<dyn Connection>` and never names a database (ADR 0003).
 pub trait Connection: Send + Sync {
     /// Run one statement and return at most `row_cap` of its rows.
-    fn run(
-        &self,
-        sql: &str,
-        row_cap: usize,
-    ) -> impl Future<Output = Result<QueryResult, QueryError>> + Send;
+    fn run<'a>(&'a self, sql: &'a str, row_cap: usize) -> RunFuture<'a>;
+}
+
+/// Open a [`Connection`] for `profile`: the one place that picks the
+/// implementation. Must be called on a tokio runtime.
+pub async fn connect(
+    profile: &ConnectionProfile,
+    password: Option<&str>,
+) -> Result<Arc<dyn Connection>, ConnectError> {
+    Ok(Arc::new(PgConnection::connect(profile, password).await?))
 }
 
 /// A [`Connection`] to PostgreSQL.
@@ -147,7 +158,13 @@ impl PgConnection {
 }
 
 impl Connection for PgConnection {
-    async fn run(&self, sql: &str, row_cap: usize) -> Result<QueryResult, QueryError> {
+    fn run<'a>(&'a self, sql: &'a str, row_cap: usize) -> RunFuture<'a> {
+        Box::pin(self.run_statement(sql, row_cap))
+    }
+}
+
+impl PgConnection {
+    async fn run_statement(&self, sql: &str, row_cap: usize) -> Result<QueryResult, QueryError> {
         // Only the end is trimmed: error positions count from the text as typed.
         let sql = sql.trim_end().trim_end_matches(';').trim_end();
         let kind = classify(sql);

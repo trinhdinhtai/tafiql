@@ -12,7 +12,7 @@ use gpui::{
     SharedString, Task, UniformListScrollHandle, Window,
 };
 use gpui_tokio_bridge::Tokio;
-use tafiql_core::{Connection, QueryError, QueryResult, StatementKind, DEFAULT_ROW_CAP};
+use tafiql_core::{QueryError, QueryResult, StatementKind, DEFAULT_ROW_CAP};
 
 use crate::i18n::I18n;
 use crate::message::Message;

@@ -9,7 +9,7 @@ use gpui::{
 };
 use gpui_tokio_bridge::Tokio;
 use tafiql_core::{
-    default_profiles_path, ConnectionProfile, KeyringSecrets, PgConnection, ProfileStore, SslMode,
+    default_profiles_path, Connection, ConnectionProfile, KeyringSecrets, ProfileStore, SslMode,
 };
 
 use crate::i18n::I18n;
@@ -25,7 +25,7 @@ pub enum ConnectionState {
     },
     Connected {
         profile: ConnectionProfile,
-        connection: Arc<PgConnection>,
+        connection: Arc<dyn Connection>,
     },
     Failed(Message),
 }
@@ -93,7 +93,7 @@ impl ProfilePanel {
     }
 
     /// The live connection, if connected.
-    pub fn connection(&self) -> Option<Arc<PgConnection>> {
+    pub fn connection(&self) -> Option<Arc<dyn Connection>> {
         match &self.state {
             ConnectionState::Connected { connection, .. } => Some(connection.clone()),
             _ => None,
@@ -240,7 +240,7 @@ impl ProfilePanel {
 
         let connecting = Tokio::spawn(cx, {
             let profile = profile.clone();
-            async move { PgConnection::connect(&profile, password.as_deref()).await }
+            async move { tafiql_core::connect(&profile, password.as_deref()).await }
         });
         self._connect_task = Some(cx.spawn(async move |this, cx| {
             let result = connecting.await;
@@ -248,7 +248,7 @@ impl ProfilePanel {
                 this.state = match result {
                     Ok(Ok(connection)) => ConnectionState::Connected {
                         profile,
-                        connection: Arc::new(connection),
+                        connection,
                     },
                     Ok(Err(e)) => ConnectionState::Failed(connect_error(&e)),
                     Err(e) => ConnectionState::Failed(
