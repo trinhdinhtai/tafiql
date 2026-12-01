@@ -160,10 +160,16 @@ impl PgConnection {
                 .map_err(|e| ConnectError::Other(error_chain(&e)))?;
         }
 
-        Ok(Self {
+        let connection = Self {
             client: Mutex::new(client),
             read_only: profile.read_only,
-        })
+        };
+        // A fresh backend pays one-time setup on its first statement
+        // (~1.4 ms against local Docker). Pay it here, while the user is
+        // already waiting for the connection, rather than on their first
+        // query. A failure here would resurface on that query anyway.
+        connection.run_statement("SELECT 1", 1).await.ok();
+        Ok(connection)
     }
 }
 
