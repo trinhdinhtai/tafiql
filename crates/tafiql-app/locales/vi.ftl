@@ -67,3 +67,4 @@ result-elapsed = { $ms } ms
 result-truncated-badge = Đã cắt ở { $count } dòng
 action-copy-all = Sao chép tất cả
 result-copied = Đã sao chép
+error-multiple-statements = Editor đang có nhiều câu lệnh. Hãy chạy từng câu một.

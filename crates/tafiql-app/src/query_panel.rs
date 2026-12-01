@@ -212,6 +212,7 @@ fn query_error(error: &QueryError, sql: &str) -> Vec<Message> {
             _ => "error-read-only-dml",
         })],
         QueryError::TransactionControl => vec![Message::new("error-transaction-control")],
+        QueryError::MultipleStatements => vec![Message::new("error-multiple-statements")],
         QueryError::ConnectionLost(detail) => {
             vec![Message::new("error-connection-lost").arg("detail", detail)]
         }

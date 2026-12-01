@@ -3,7 +3,7 @@
 //! Classification powers Read-Only Profile enforcement (and, later, the
 //! destructive-SQL guard), so the cases here are the ones a user can type.
 
-use tafiql_core::{classify, StatementKind};
+use tafiql_core::{classify, statement_count, StatementKind};
 
 #[test]
 fn select_is_a_query() {
@@ -133,4 +133,29 @@ fn transaction_control_is_its_own_kind() {
 fn select_into_inside_a_cte_statement_creates_a_table() {
     let sql = "WITH x AS (SELECT 1 AS id) SELECT * INTO copy FROM x";
     assert_eq!(classify(sql), StatementKind::Ddl);
+}
+
+#[test]
+fn statements_are_counted_by_top_level_semicolons() {
+    assert_eq!(statement_count("SELECT 1"), 1);
+    assert_eq!(statement_count("SELECT 1;"), 1);
+    assert_eq!(statement_count("SELECT 1;  ;\n"), 1);
+    assert_eq!(statement_count("SELECT 1; DELETE FROM t"), 2);
+    assert_eq!(statement_count("  -- only a comment\n"), 0);
+}
+
+#[test]
+fn semicolons_inside_literals_comments_and_bodies_do_not_split() {
+    for sql in [
+        "SELECT 'a;b'",
+        "SELECT \"odd;name\" FROM t",
+        "SELECT 1 -- trailing; comment",
+        "SELECT /* a; b */ 1",
+        "SELECT $$ x; y $$",
+        "SELECT $fn$ BEGIN; END $fn$",
+        r"SELECT E'it\'s; fine'",
+        "DO $$ BEGIN PERFORM 1; PERFORM 2; END $$",
+    ] {
+        assert_eq!(statement_count(sql), 1, "{sql}");
+    }
 }

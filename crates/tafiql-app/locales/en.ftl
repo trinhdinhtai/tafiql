@@ -67,3 +67,4 @@ result-elapsed = { $ms } ms
 result-truncated-badge = Truncated at { $count } rows
 action-copy-all = Copy all
 result-copied = Copied
+error-multiple-statements = The editor holds more than one statement. Run them one at a time.

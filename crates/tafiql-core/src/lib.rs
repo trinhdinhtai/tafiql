@@ -18,4 +18,4 @@ pub use profile::{
     StoreError,
 };
 pub use simulated_source::{Row, RowKey, SimulatedSource};
-pub use statement::{classify, StatementKind};
+pub use statement::{classify, statement_count, StatementKind};

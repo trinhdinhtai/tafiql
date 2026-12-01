@@ -32,15 +32,34 @@ impl StatementKind {
 
 /// Classify one SQL statement.
 pub fn classify(sql: &str) -> StatementKind {
-    classify_tokens(&tokenize(sql))
+    let tokens = tokenize(sql);
+    let kind = statements(&tokens)
+        .next()
+        .map_or(StatementKind::Other, classify_tokens);
+    kind
 }
 
 /// Whether `sql` is a read-only query PostgreSQL accepts in `DECLARE ...
 /// CURSOR FOR`, so its rows can be fetched a window at a time.
 pub(crate) fn is_cursor_query(sql: &str) -> bool {
     let tokens = tokenize(sql);
-    matches!(leading(&tokens).first(), Some(Token::Word(w)) if matches!(w.as_str(), "SELECT" | "WITH" | "VALUES" | "TABLE"))
-        && classify_tokens(&tokens) == StatementKind::Query
+    let first = statements(&tokens).next().unwrap_or(&[]);
+    matches!(leading(first).first(), Some(Token::Word(w)) if matches!(w.as_str(), "SELECT" | "WITH" | "VALUES" | "TABLE"))
+        && classify_tokens(first) == StatementKind::Query
+}
+
+/// How many statements `sql` holds: non-empty runs between top-level
+/// semicolons. Semicolons inside literals, quoted identifiers, comments and
+/// dollar-quoted bodies don't count. Text that is only comments holds none.
+pub fn statement_count(sql: &str) -> usize {
+    statements(&tokenize(sql)).count()
+}
+
+/// The non-empty statements in a token stream.
+fn statements(tokens: &[Token]) -> impl Iterator<Item = &[Token]> {
+    tokens
+        .split(|t| *t == Token::Semicolon)
+        .filter(|statement| !statement.is_empty())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,6 +68,8 @@ enum Token {
     Word(String),
     Open,
     Close,
+    /// A top-level statement separator.
+    Semicolon,
 }
 
 /// The tokens from the first word on, past any opening parentheses.
@@ -103,7 +124,7 @@ fn classify_with(tokens: &[Token]) -> StatementKind {
                     kind = kind.max(word_kind);
                 }
             }
-            Token::Word(_) => {}
+            Token::Word(_) | Token::Semicolon => {}
         }
         after_open = false;
     }
@@ -156,6 +177,7 @@ fn has_top_level_word(tokens: &[Token], needle: &str) -> bool {
             false
         }
         Token::Word(word) => depth == 0 && word == needle,
+        Token::Semicolon => false,
     })
 }
 
@@ -198,6 +220,10 @@ fn tokenize(sql: &str) -> Vec<Token> {
             }
             ')' => {
                 tokens.push(Token::Close);
+                i += 1;
+            }
+            ';' => {
+                tokens.push(Token::Semicolon);
                 i += 1;
             }
             c if c.is_alphabetic() || c == '_' => {

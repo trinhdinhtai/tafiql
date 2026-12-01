@@ -14,7 +14,7 @@ use tokio_postgres::error::{ErrorPosition, SqlState};
 use tokio_postgres::{Client, SimpleQueryMessage};
 
 use crate::profile::{ConnectionProfile, SslMode};
-use crate::statement::{classify, is_cursor_query, StatementKind};
+use crate::statement::{classify, is_cursor_query, statement_count, StatementKind};
 
 /// How many rows a result shows before it is cut off as truncated.
 pub const DEFAULT_ROW_CAP: usize = 1000;
@@ -78,6 +78,9 @@ pub enum QueryError {
     /// back behind the user's back.
     #[error("explicit transaction control is not supported; each statement commits on its own")]
     TransactionControl,
+    /// The text holds more than one statement; run them one at a time.
+    #[error("the text holds more than one statement; run them one at a time")]
+    MultipleStatements,
     /// The connection dropped; reconnect to continue.
     #[error("the connection was lost: {0}")]
     ConnectionLost(String),
@@ -180,77 +183,82 @@ impl PgConnection {
         if self.read_only && kind.modifies_data() {
             return Err(QueryError::ReadOnly { kind });
         }
+        // The analyzer is the gate that makes splicing `sql` into the
+        // batches below safe: exactly one statement, or nothing is sent.
+        match statement_count(sql) {
+            0 => return Ok(QueryResult::default()),
+            1 => {}
+            _ => return Err(QueryError::MultipleStatements),
+        }
         let client = self.client.lock().await;
 
-        // Preparing first proves the text is exactly one statement (so it is
-        // safe to splice into the batches below) and yields its columns
-        // without running it. Everything after it is one round trip.
-        let statement = client.prepare(sql).await.map_err(|e| query_error(e, 0))?;
-        let column_types: Vec<String> = statement
-            .columns()
-            .iter()
-            .map(|c| c.type_().name().to_string())
-            .collect();
-        let columns: Vec<String> = statement
-            .columns()
-            .iter()
-            .map(|c| c.name().to_string())
-            .collect();
-
-        if !is_cursor_query(sql) {
-            // DDL, DML and utility statements run as-is; their output
-            // (RETURNING, SHOW, EXPLAIN) is small by nature. On a Read-Only
-            // Profile they run inside a READ ONLY transaction, so no session
-            // setting or prepared statement can smuggle a write through.
-            let messages = if self.read_only {
-                in_transaction(&client, true, "", sql, "").await?
+        let cursor = is_cursor_query(sql);
+        let fetch = format!("; FETCH FORWARD {} FROM tafiql_cursor", row_cap + 1);
+        let execute = async {
+            if cursor {
+                // Rows come back as text through a cursor in the simple
+                // protocol, and only `row_cap + 1` of them cross the wire.
+                in_transaction(
+                    &client,
+                    self.read_only,
+                    "DECLARE tafiql_cursor NO SCROLL CURSOR FOR ",
+                    sql,
+                    &fetch,
+                )
+                .await
+            } else if self.read_only {
+                // On a Read-Only Profile everything runs inside a READ ONLY
+                // transaction, so no session setting or prepared statement
+                // can smuggle a write through.
+                in_transaction(&client, true, "", sql, "").await
             } else {
+                // DDL, DML and utility statements run as-is; their output
+                // (RETURNING, SHOW, EXPLAIN) is small by nature.
                 client
                     .simple_query(sql)
                     .await
-                    .map_err(|e| query_error(e, 0))?
-            };
-            let (rows, truncated) = capped_rows(&messages, row_cap);
-            // The statement's own completion: after BEGIN's when wrapped.
-            let rows_affected = (kind == StatementKind::Dml)
-                .then(|| {
-                    messages
-                        .iter()
-                        .filter_map(|m| match m {
-                            SimpleQueryMessage::CommandComplete(n) => Some(*n),
-                            _ => None,
-                        })
-                        .nth(usize::from(self.read_only))
-                })
-                .flatten();
-            return Ok(QueryResult {
-                columns,
-                column_types,
-                rows,
-                truncated,
-                rows_affected,
-            });
-        }
+                    .map_err(|e| query_error(e, 0))
+            }
+        };
+        // Describing the statement only supplies column names and types, so
+        // it goes out alongside the batch: one round trip for both. The
+        // batch's outcome is the truth.
+        let (described, executed) = tokio::join!(client.prepare(sql), execute);
+        let messages = executed?;
 
-        // Rows come back as text through a cursor in the simple protocol,
-        // and only `row_cap + 1` of them ever cross the wire.
-        let fetch = format!("; FETCH FORWARD {} FROM tafiql_cursor", row_cap + 1);
-        let messages = in_transaction(
-            &client,
-            self.read_only,
-            "DECLARE tafiql_cursor NO SCROLL CURSOR FOR ",
-            sql,
-            &fetch,
-        )
-        .await?;
-
+        let (columns, column_types) = match described {
+            Ok(statement) => statement
+                .columns()
+                .iter()
+                .map(|c| (c.name().to_string(), c.type_().name().to_string()))
+                .unzip(),
+            // Some statements run but can't be described; names still come
+            // with the rows.
+            Err(_) => {
+                let names = row_description(&messages);
+                let types = vec![String::new(); names.len()];
+                (names, types)
+            }
+        };
         let (rows, truncated) = capped_rows(&messages, row_cap);
+        // The statement's own completion: after BEGIN's when wrapped.
+        let rows_affected = (kind == StatementKind::Dml)
+            .then(|| {
+                messages
+                    .iter()
+                    .filter_map(|m| match m {
+                        SimpleQueryMessage::CommandComplete(n) => Some(*n),
+                        _ => None,
+                    })
+                    .nth(usize::from(self.read_only))
+            })
+            .flatten();
         Ok(QueryResult {
             columns,
             column_types,
             rows,
             truncated,
-            rows_affected: None,
+            rows_affected,
         })
     }
 }
@@ -284,6 +292,19 @@ async fn in_transaction(
             Err(query_error(e, prefix.chars().count() as u32))
         }
     }
+}
+
+/// Column names as the server sent them with the rows.
+fn row_description(messages: &[SimpleQueryMessage]) -> Vec<String> {
+    messages
+        .iter()
+        .find_map(|m| match m {
+            SimpleQueryMessage::RowDescription(columns) => {
+                Some(columns.iter().map(|c| c.name().to_string()).collect())
+            }
+            _ => None,
+        })
+        .unwrap_or_default()
 }
 
 /// The first `row_cap` rows as text, and whether more were returned.

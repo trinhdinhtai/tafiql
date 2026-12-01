@@ -385,3 +385,20 @@ async fn a_result_names_each_column_type() {
         ["int4", "text", "bool", "numeric", "timestamptz"]
     );
 }
+
+#[tokio::test]
+#[ignore = "needs Docker (testcontainers)"]
+async fn several_statements_at_once_are_refused_before_any_of_them_runs() {
+    let (_pg, profile) = start_postgres().await;
+    let conn = PgConnection::connect(&profile, Some("postgres"))
+        .await
+        .unwrap();
+    conn.run("CREATE TABLE t (id int)", 10).await.unwrap();
+    conn.run("INSERT INTO t VALUES (1)", 10).await.unwrap();
+
+    let refused = conn.run("SELECT 1; DELETE FROM t", 10).await.unwrap_err();
+    assert_eq!(refused, QueryError::MultipleStatements);
+
+    let rows = conn.run("SELECT id FROM t", 10).await.unwrap();
+    assert_eq!(rows.rows, [[Some("1".to_string())]]);
+}
