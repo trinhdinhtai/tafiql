@@ -218,30 +218,21 @@ const DIMMED: f32 = 0.45;
 /// Three dots pulsing in turn: the loading indicator.
 fn loading_dots(theme: &Theme) -> impl IntoElement {
     const CYCLE: Duration = Duration::from_millis(900);
-    div()
-        .flex()
-        .gap_1p5()
-        .px_3()
-        .py_2()
-        .rounded_md()
-        .bg(theme.panel)
-        .border_1()
-        .border_color(theme.border)
-        .children((0..3usize).map(|dot| {
-            div()
-                .size(px(8.))
-                .rounded_full()
-                .bg(theme.muted_foreground)
-                .with_animation(
-                    ("loading-dot", dot),
-                    Animation::new(CYCLE).repeat(),
-                    move |this, progress| {
-                        // Each dot peaks a third of a cycle after the last.
-                        let phase = (progress - dot as f32 / 3.).rem_euclid(1.);
-                        this.opacity(0.25 + 0.75 * (1. - (phase * 2. - 1.).abs()))
-                    },
-                )
-        }))
+    div().flex().gap_1().children((0..3usize).map(|dot| {
+        div()
+            .size(px(5.))
+            .rounded_full()
+            .bg(theme.muted_foreground)
+            .with_animation(
+                ("loading-dot", dot),
+                Animation::new(CYCLE).repeat(),
+                move |this, progress| {
+                    // Each dot peaks a third of a cycle after the last.
+                    let phase = (progress - dot as f32 / 3.).rem_euclid(1.);
+                    this.opacity(0.25 + 0.75 * (1. - (phase * 2. - 1.).abs()))
+                },
+            )
+    }))
 }
 
 impl Render for QueryPanel {
