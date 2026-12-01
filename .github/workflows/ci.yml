@@ -48,3 +48,18 @@ jobs:
           name: tafiql-app-windows-x64
           path: target/release/tafiql-app.exe
           if-no-files-found: error
+
+  core-postgres:
+    # The Connection tests need a real PostgreSQL via testcontainers, which
+    # needs Linux containers — so tafiql-core (GPUI-free) is also tested on
+    # Linux, including the Docker-backed tests ignored elsewhere.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@1.99.1
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Core tests against PostgreSQL
+        run: cargo test -p tafiql-core -- --include-ignored
