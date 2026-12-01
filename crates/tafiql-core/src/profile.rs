@@ -128,8 +128,13 @@ impl<S: SecretStore> ProfileStore<S> {
     }
 }
 
-/// The default profile file: `<config dir>/tafiql/profiles.toml`.
+/// The default profile file: `<config dir>/tafiql/profiles.toml`, or
+/// `$TAFIQL_CONFIG_DIR/profiles.toml` when that variable is set (manual
+/// testing against a scratch directory, portable setups).
 pub fn default_profiles_path() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("TAFIQL_CONFIG_DIR") {
+        return Some(PathBuf::from(dir).join("profiles.toml"));
+    }
     dirs::config_dir().map(|dir| dir.join("tafiql").join("profiles.toml"))
 }
 
