@@ -63,3 +63,4 @@ error-hint = Hint: { $hint }
 error-connection-lost = The connection was lost. Connect again to continue. ({ $detail })
 error-raw = { $text }
 error-transaction-control = BEGIN, COMMIT and ROLLBACK are not supported yet: each statement runs and commits on its own.
+error-password-missing = The server needs a password for user “{ $user }”, and none is saved for this profile. Type it in the Password field, then connect again.

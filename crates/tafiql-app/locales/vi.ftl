@@ -63,3 +63,4 @@ error-hint = Gợi ý: { $hint }
 error-connection-lost = Mất kết nối. Hãy kết nối lại để tiếp tục. ({ $detail })
 error-raw = { $text }
 error-transaction-control = Chưa hỗ trợ BEGIN, COMMIT và ROLLBACK: mỗi câu lệnh tự chạy và tự commit.
+error-password-missing = Máy chủ cần mật khẩu cho người dùng “{ $user }” nhưng profile này chưa lưu mật khẩu. Hãy gõ vào ô Mật khẩu rồi kết nối lại.

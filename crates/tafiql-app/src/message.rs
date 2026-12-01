@@ -44,6 +44,9 @@ pub fn connect_error(error: &ConnectError) -> Message {
         ConnectError::AuthFailed { user, detail } => Message::new("error-auth")
             .arg("user", user)
             .arg("detail", detail),
+        ConnectError::PasswordMissing { user } => {
+            Message::new("error-password-missing").arg("user", user)
+        }
         ConnectError::UnknownDatabase { database } => {
             Message::new("error-unknown-db").arg("database", database)
         }

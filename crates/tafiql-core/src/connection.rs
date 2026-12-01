@@ -41,6 +41,9 @@ pub enum ConnectError {
     },
     #[error("authentication failed for user {user}: {detail}")]
     AuthFailed { user: String, detail: String },
+    /// The server asked for a password and the profile has none stored.
+    #[error("the server requires a password for user {user} and none was given")]
+    PasswordMissing { user: String },
     #[error("database {database} does not exist")]
     UnknownDatabase { database: String },
     #[error("TLS negotiation failed: {0}")]
@@ -329,9 +332,8 @@ fn connect_error(profile: &ConnectionProfile, e: tokio_postgres::Error) -> Conne
             detail,
         }
     } else if detail.contains("password missing") {
-        ConnectError::AuthFailed {
+        ConnectError::PasswordMissing {
             user: profile.user.clone(),
-            detail,
         }
     } else {
         ConnectError::Other(detail)

@@ -352,3 +352,15 @@ async fn connect_hands_back_a_database_agnostic_connection() {
     let result = conn.run("SELECT 42 AS answer", 10).await.unwrap();
     assert_eq!(result.rows, [[Some("42".to_string())]]);
 }
+
+#[tokio::test]
+#[ignore = "needs Docker (testcontainers)"]
+async fn connecting_without_a_password_says_the_password_is_missing() {
+    let (_pg, profile) = start_postgres().await;
+    let result = PgConnection::connect(&profile, None).await;
+    assert!(
+        matches!(&result, Err(ConnectError::PasswordMissing { user }) if user == "postgres"),
+        "{:?}",
+        result.err()
+    );
+}
