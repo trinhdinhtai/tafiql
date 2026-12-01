@@ -25,7 +25,7 @@ pub enum ConnectionState {
     },
     Connected {
         profile: ConnectionProfile,
-        _connection: Arc<PgConnection>,
+        connection: Arc<PgConnection>,
     },
     Failed(Message),
 }
@@ -90,6 +90,14 @@ impl ProfilePanel {
             None => panel.clear_form(cx),
         }
         panel
+    }
+
+    /// The live connection, if connected.
+    pub fn connection(&self) -> Option<Arc<PgConnection>> {
+        match &self.state {
+            ConnectionState::Connected { connection, .. } => Some(connection.clone()),
+            _ => None,
+        }
     }
 
     /// The field to focus when the window opens.
@@ -240,7 +248,7 @@ impl ProfilePanel {
                 this.state = match result {
                     Ok(Ok(connection)) => ConnectionState::Connected {
                         profile,
-                        _connection: Arc::new(connection),
+                        connection: Arc::new(connection),
                     },
                     Ok(Err(e)) => ConnectionState::Failed(connect_error(&e)),
                     Err(e) => ConnectionState::Failed(
@@ -342,7 +350,8 @@ impl ProfilePanel {
                     .rounded_full()
                     .bg(color),
             )
-            .child(div().flex_1().text_color(color).child(text))
+            // min_w_0 lets long messages wrap instead of overflowing the panel.
+            .child(div().flex_1().min_w_0().text_color(color).child(text))
     }
 }
 
@@ -412,6 +421,7 @@ impl Render for ProfilePanel {
 
         let notice = self.notice.as_ref().map(|notice| {
             div()
+                .w_full()
                 .text_size(px(12.))
                 .text_color(if notice.is_error {
                     theme.danger

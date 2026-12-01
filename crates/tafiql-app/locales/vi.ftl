@@ -2,7 +2,6 @@
 
 app-title = tafiql
 shell-subtitle = Ứng dụng khách PostgreSQL gốc — Windowed Fetch, mở tức thì.
-shell-welcome = Chào mừng đến với tafiql
 language-toggle = Chuyển sang tiếng Anh
 
 ## Connection Profiles
@@ -62,3 +61,4 @@ error-read-only-ddl = Đây là profile chỉ đọc nên câu lệnh đổi c�
 error-position = ở dòng { $line }, cột { $column }
 error-hint = Gợi ý: { $hint }
 error-connection-lost = Mất kết nối. Hãy kết nối lại để tiếp tục. ({ $detail })
+error-raw = { $text }

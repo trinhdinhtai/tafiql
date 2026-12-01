@@ -6,6 +6,7 @@
 mod i18n;
 mod message;
 mod profile_panel;
+mod query_panel;
 mod text_input;
 mod theme;
 
@@ -16,6 +17,7 @@ use gpui::{
 
 use i18n::{I18n, UiLanguage};
 use profile_panel::ProfilePanel;
+use query_panel::QueryPanel;
 use theme::Theme;
 
 actions!(workspace, [FocusNext, FocusPrevious]);
@@ -25,6 +27,7 @@ fn main() {
         cx.set_global(I18n::new(UiLanguage::English));
         gpui_tokio_bridge::init(cx);
         text_input::bind_keys(cx);
+        query_panel::bind_keys(cx);
         cx.bind_keys([
             KeyBinding::new("tab", FocusNext, None),
             KeyBinding::new("shift-tab", FocusPrevious, None),
@@ -66,15 +69,19 @@ fn main() {
     });
 }
 
-/// The root view: header on top, Connection Profiles on the left.
+/// The root view: header on top, Connection Profiles on the left, the
+/// editor and its results on the right.
 struct Workspace {
     profiles: Entity<ProfilePanel>,
+    query: Entity<QueryPanel>,
 }
 
 impl Workspace {
     fn new(cx: &mut Context<Self>) -> Self {
+        let profiles = cx.new(ProfilePanel::new);
         Self {
-            profiles: cx.new(ProfilePanel::new),
+            query: cx.new(|cx| QueryPanel::new(profiles.clone(), cx)),
+            profiles,
         }
     }
 
@@ -165,15 +172,7 @@ impl Render for Workspace {
                             .border_color(theme.border)
                             .child(self.profiles.clone()),
                     )
-                    .child(
-                        div()
-                            .flex_1()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_color(theme.muted_foreground)
-                            .child(i18n.tr("shell-welcome")),
-                    ),
+                    .child(div().flex_1().min_w_0().child(self.query.clone())),
             )
     }
 }

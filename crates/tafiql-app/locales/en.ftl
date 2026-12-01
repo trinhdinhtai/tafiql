@@ -2,7 +2,6 @@
 
 app-title = tafiql
 shell-subtitle = Native PostgreSQL client — Windowed Fetch, instant open.
-shell-welcome = Welcome to tafiql
 language-toggle = Switch to Vietnamese
 
 ## Connection Profiles
@@ -62,3 +61,4 @@ error-read-only-ddl = This is a read-only profile, so statements that change the
 error-position = at line { $line }, column { $column }
 error-hint = Hint: { $hint }
 error-connection-lost = The connection was lost. Connect again to continue. ({ $detail })
+error-raw = { $text }

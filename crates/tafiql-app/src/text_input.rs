@@ -104,6 +104,12 @@ impl TextInput {
         }
     }
 
+    /// Enter inserts a newline instead of bubbling up.
+    pub fn multiline(mut self) -> Self {
+        self.multiline = true;
+        self
+    }
+
     /// Show a bullet per character (password fields).
     pub fn masked(mut self) -> Self {
         self.masked = true;
