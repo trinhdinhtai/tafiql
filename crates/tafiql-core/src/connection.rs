@@ -61,6 +61,10 @@ pub enum QueryError {
         /// 1-based character offset into the statement, when Postgres reports one.
         position: Option<u32>,
     },
+    /// The profile is a Read-Only Profile and the statement modifies data;
+    /// it was refused before reaching the server.
+    #[error("this profile is read-only and the statement would modify data")]
+    ReadOnly { kind: StatementKind },
     /// The connection dropped; reconnect to continue.
     #[error("the connection was lost: {0}")]
     ConnectionLost(String),
@@ -80,6 +84,7 @@ pub trait Connection: Send + Sync {
 pub struct PgConnection {
     /// One statement at a time: a run owns the session for its duration.
     client: Mutex<Client>,
+    read_only: bool,
 }
 
 impl PgConnection {
@@ -120,8 +125,18 @@ impl PgConnection {
             .map_err(|e| connect_error(profile, e))?;
         tokio::spawn(connection);
 
+        if profile.read_only {
+            // Backstop for writes the analyzer cannot see (functions,
+            // prepared statements): every transaction defaults to read-only.
+            client
+                .batch_execute("SET default_transaction_read_only = on")
+                .await
+                .map_err(|e| ConnectError::Other(error_chain(&e)))?;
+        }
+
         Ok(Self {
             client: Mutex::new(client),
+            read_only: profile.read_only,
         })
     }
 }
@@ -129,6 +144,10 @@ impl PgConnection {
 impl Connection for PgConnection {
     async fn run(&self, sql: &str, row_cap: usize) -> Result<QueryResult, QueryError> {
         let sql = sql.trim().trim_end_matches(';').trim_end();
+        let kind = classify(sql);
+        if self.read_only && kind.modifies_data() {
+            return Err(QueryError::ReadOnly { kind });
+        }
         let mut client = self.client.lock().await;
 
         // Preparing first proves the text is exactly one statement and
@@ -150,7 +169,7 @@ impl Connection for PgConnection {
             let mut rows = text_rows(&messages);
             let truncated = rows.len() > row_cap;
             rows.truncate(row_cap);
-            let rows_affected = (classify(sql) == StatementKind::Dml)
+            let rows_affected = (kind == StatementKind::Dml)
                 .then(|| {
                     messages.iter().find_map(|m| match m {
                         SimpleQueryMessage::CommandComplete(n) => Some(*n),
@@ -170,7 +189,12 @@ impl Connection for PgConnection {
         // and only `row_cap + 1` of them ever cross the wire.
         let declare = format!("DECLARE tafiql_cursor NO SCROLL CURSOR FOR {sql}");
         let offset = (declare.len() - sql.len()) as u32;
-        let tx = client.transaction().await.map_err(|e| query_error(e, 0))?;
+        let tx = client
+            .build_transaction()
+            .read_only(self.read_only)
+            .start()
+            .await
+            .map_err(|e| query_error(e, 0))?;
         tx.simple_query(&declare)
             .await
             .map_err(|e| query_error(e, offset))?;

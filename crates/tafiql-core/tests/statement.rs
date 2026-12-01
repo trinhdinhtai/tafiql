@@ -99,3 +99,12 @@ fn other_read_only_forms_are_queries() {
         assert_eq!(classify(sql), StatementKind::Query, "{sql}");
     }
 }
+
+#[test]
+fn anonymous_code_blocks_and_procedure_calls_count_as_dml() {
+    assert_eq!(
+        classify("DO $$ BEGIN PERFORM 1; END $$"),
+        StatementKind::Dml
+    );
+    assert_eq!(classify("CALL refresh_stats()"), StatementKind::Dml);
+}

@@ -5,7 +5,9 @@
 //! locally `cargo test -p tafiql-core --test postgres -- --include-ignored`
 //! does too.
 
-use tafiql_core::{ConnectError, Connection, ConnectionProfile, PgConnection, QueryError, SslMode};
+use tafiql_core::{
+    ConnectError, Connection, ConnectionProfile, PgConnection, QueryError, SslMode, StatementKind,
+};
 use testcontainers_modules::postgres::Postgres;
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use testcontainers_modules::testcontainers::ContainerAsync;
@@ -181,5 +183,76 @@ async fn a_host_with_nothing_listening_is_reported_as_unreachable() {
         matches!(&result, Err(ConnectError::Unreachable { port: 1, .. })),
         "{:?}",
         result.err()
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs Docker (testcontainers)"]
+async fn a_read_only_profile_refuses_dml_and_ddl_and_leaves_the_data_alone() {
+    let (_pg, profile) = start_postgres().await;
+    let writer = PgConnection::connect(&profile, Some("postgres"))
+        .await
+        .unwrap();
+    writer.run("CREATE TABLE t (id int); ", 100).await.unwrap();
+    writer.run("INSERT INTO t VALUES (1)", 100).await.unwrap();
+
+    let read_only = ConnectionProfile {
+        read_only: true,
+        ..profile
+    };
+    let reader = PgConnection::connect(&read_only, Some("postgres"))
+        .await
+        .unwrap();
+
+    for (sql, kind) in [
+        ("DELETE FROM t", StatementKind::Dml),
+        (
+            "WITH d AS (DELETE FROM t RETURNING id) SELECT * FROM d",
+            StatementKind::Dml,
+        ),
+        ("DO $$ BEGIN DELETE FROM t; END $$", StatementKind::Dml),
+        ("DROP TABLE t", StatementKind::Ddl),
+        ("SELECT * INTO t_copy FROM t", StatementKind::Ddl),
+    ] {
+        let refused = reader.run(sql, 100).await.unwrap_err();
+        assert_eq!(refused, QueryError::ReadOnly { kind }, "{sql}");
+    }
+
+    let rows = reader.run("SELECT id FROM t", 100).await.unwrap();
+    assert_eq!(rows.rows, [[Some("1".to_string())]]);
+}
+
+#[tokio::test]
+#[ignore = "needs Docker (testcontainers)"]
+async fn a_read_only_profile_is_backed_by_a_read_only_session_on_the_server() {
+    let (_pg, profile) = start_postgres().await;
+    let writer = PgConnection::connect(&profile, Some("postgres"))
+        .await
+        .unwrap();
+    writer.run("CREATE TABLE t (id int)", 100).await.unwrap();
+    writer
+        .run(
+            "CREATE FUNCTION sneaky() RETURNS int LANGUAGE sql \
+             AS 'INSERT INTO t VALUES (1) RETURNING id'",
+            100,
+        )
+        .await
+        .unwrap();
+
+    let reader = PgConnection::connect(
+        &ConnectionProfile {
+            read_only: true,
+            ..profile
+        },
+        Some("postgres"),
+    )
+    .await
+    .unwrap();
+
+    // The analyzer sees a plain SELECT; the server still refuses the write.
+    let refused = reader.run("SELECT sneaky()", 100).await.unwrap_err();
+    assert!(
+        matches!(&refused, QueryError::Database { code, .. } if code == "25006"),
+        "{refused:?}"
     );
 }

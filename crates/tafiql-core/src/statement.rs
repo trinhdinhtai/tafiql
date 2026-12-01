@@ -13,7 +13,8 @@ pub enum StatementKind {
     Other,
     /// Reads data only: SELECT, VALUES, TABLE, SHOW, EXPLAIN (without ANALYZE).
     Query,
-    /// Modifies rows: INSERT, UPDATE, DELETE, MERGE, COPY.
+    /// Modifies rows: INSERT, UPDATE, DELETE, MERGE, COPY; also DO and CALL,
+    /// which run arbitrary code.
     Dml,
     /// Modifies schema, privileges or whole tables: CREATE, ALTER, DROP,
     /// TRUNCATE, SELECT INTO, ...
@@ -143,7 +144,7 @@ fn has_top_level_word(tokens: &[Token], needle: &str) -> bool {
 fn kind_of_keyword(keyword: &str) -> StatementKind {
     match keyword {
         "SELECT" | "VALUES" | "TABLE" | "SHOW" | "EXPLAIN" => StatementKind::Query,
-        "INSERT" | "UPDATE" | "DELETE" | "MERGE" | "COPY" => StatementKind::Dml,
+        "INSERT" | "UPDATE" | "DELETE" | "MERGE" | "COPY" | "DO" | "CALL" => StatementKind::Dml,
         "CREATE" | "ALTER" | "DROP" | "TRUNCATE" | "GRANT" | "REVOKE" | "COMMENT" | "REINDEX"
         | "CLUSTER" | "VACUUM" | "REFRESH" | "SECURITY" | "IMPORT" => StatementKind::Ddl,
         _ => StatementKind::Other,
