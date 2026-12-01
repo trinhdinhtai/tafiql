@@ -108,3 +108,29 @@ fn anonymous_code_blocks_and_procedure_calls_count_as_dml() {
     );
     assert_eq!(classify("CALL refresh_stats()"), StatementKind::Dml);
 }
+
+#[test]
+fn transaction_control_is_its_own_kind() {
+    for sql in [
+        "BEGIN",
+        "begin read write",
+        "START TRANSACTION",
+        "COMMIT",
+        "END",
+        "ROLLBACK",
+        "ABORT",
+        "SAVEPOINT a",
+        "RELEASE SAVEPOINT a",
+        "PREPARE TRANSACTION 'x'",
+        "COMMIT PREPARED 'x'",
+    ] {
+        assert_eq!(classify(sql), StatementKind::Transaction, "{sql}");
+    }
+    assert_eq!(classify("PREPARE q AS SELECT 1"), StatementKind::Other);
+}
+
+#[test]
+fn select_into_inside_a_cte_statement_creates_a_table() {
+    let sql = "WITH x AS (SELECT 1 AS id) SELECT * INTO copy FROM x";
+    assert_eq!(classify(sql), StatementKind::Ddl);
+}

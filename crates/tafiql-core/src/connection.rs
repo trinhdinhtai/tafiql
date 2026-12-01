@@ -65,6 +65,11 @@ pub enum QueryError {
     /// it was refused before reaching the server.
     #[error("this profile is read-only and the statement would modify data")]
     ReadOnly { kind: StatementKind },
+    /// BEGIN, COMMIT, ROLLBACK and friends are refused: every run is its
+    /// own transaction, so a user-opened one would be committed or rolled
+    /// back behind the user's back.
+    #[error("explicit transaction control is not supported; each statement commits on its own")]
+    TransactionControl,
     /// The connection dropped; reconnect to continue.
     #[error("the connection was lost: {0}")]
     ConnectionLost(String),
@@ -146,6 +151,9 @@ impl Connection for PgConnection {
         // Only the end is trimmed: error positions count from the text as typed.
         let sql = sql.trim_end().trim_end_matches(';').trim_end();
         let kind = classify(sql);
+        if kind == StatementKind::Transaction {
+            return Err(QueryError::TransactionControl);
+        }
         if self.read_only && kind.modifies_data() {
             return Err(QueryError::ReadOnly { kind });
         }
@@ -162,14 +170,26 @@ impl Connection for PgConnection {
 
         if !is_cursor_query(sql) {
             // DDL, DML and utility statements run as-is; their output
-            // (RETURNING, SHOW, EXPLAIN) is small by nature.
-            let messages = client
-                .simple_query(sql)
-                .await
-                .map_err(|e| query_error(e, 0))?;
-            let mut rows = text_rows(&messages);
-            let truncated = rows.len() > row_cap;
-            rows.truncate(row_cap);
+            // (RETURNING, SHOW, EXPLAIN) is small by nature. On a Read-Only
+            // Profile they run inside a READ ONLY transaction, so no session
+            // setting or prepared statement can smuggle a write through.
+            let messages = if self.read_only {
+                let tx = client
+                    .build_transaction()
+                    .read_only(true)
+                    .start()
+                    .await
+                    .map_err(|e| query_error(e, 0))?;
+                let messages = tx.simple_query(sql).await.map_err(|e| query_error(e, 0))?;
+                tx.commit().await.map_err(|e| query_error(e, 0))?;
+                messages
+            } else {
+                client
+                    .simple_query(sql)
+                    .await
+                    .map_err(|e| query_error(e, 0))?
+            };
+            let (rows, truncated) = capped_rows(&messages, row_cap);
             let rows_affected = (kind == StatementKind::Dml)
                 .then(|| {
                     messages.iter().find_map(|m| match m {
@@ -205,9 +225,7 @@ impl Connection for PgConnection {
             .map_err(|e| query_error(e, 0))?;
         tx.commit().await.map_err(|e| query_error(e, 0))?;
 
-        let mut rows = text_rows(&messages);
-        let truncated = rows.len() > row_cap;
-        rows.truncate(row_cap);
+        let (rows, truncated) = capped_rows(&messages, row_cap);
         Ok(QueryResult {
             columns,
             rows,
@@ -217,18 +235,22 @@ impl Connection for PgConnection {
     }
 }
 
-fn text_rows(messages: &[SimpleQueryMessage]) -> Vec<Vec<Option<String>>> {
-    messages
-        .iter()
-        .filter_map(|message| match message {
-            SimpleQueryMessage::Row(row) => Some(
-                (0..row.len())
-                    .map(|i| row.get(i).map(str::to_string))
-                    .collect(),
-            ),
-            _ => None,
-        })
-        .collect()
+/// The first `row_cap` rows as text, and whether more were returned.
+fn capped_rows(
+    messages: &[SimpleQueryMessage],
+    row_cap: usize,
+) -> (Vec<Vec<Option<String>>>, bool) {
+    let mut rows = messages.iter().filter_map(|message| match message {
+        SimpleQueryMessage::Row(row) => Some(
+            (0..row.len())
+                .map(|i| row.get(i).map(str::to_string))
+                .collect::<Vec<_>>(),
+        ),
+        _ => None,
+    });
+    let capped: Vec<_> = rows.by_ref().take(row_cap).collect();
+    let truncated = rows.next().is_some();
+    (capped, truncated)
 }
 
 /// Map a server or transport error; `offset` is how many characters of

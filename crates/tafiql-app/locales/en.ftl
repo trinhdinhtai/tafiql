@@ -62,3 +62,4 @@ error-position = at line { $line }, column { $column }
 error-hint = Hint: { $hint }
 error-connection-lost = The connection was lost. Connect again to continue. ({ $detail })
 error-raw = { $text }
+error-transaction-control = BEGIN, COMMIT and ROLLBACK are not supported yet: each statement runs and commits on its own.

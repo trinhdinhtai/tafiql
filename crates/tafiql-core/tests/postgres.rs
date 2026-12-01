@@ -282,3 +282,62 @@ async fn error_positions_count_from_the_text_as_typed_including_leading_lines() 
         "{error:?}"
     );
 }
+
+#[tokio::test]
+#[ignore = "needs Docker (testcontainers)"]
+async fn a_read_only_profile_cannot_be_talked_out_of_read_only() {
+    let (_pg, profile) = start_postgres().await;
+    let writer = PgConnection::connect(&profile, Some("postgres"))
+        .await
+        .unwrap();
+    writer.run("CREATE TABLE t (id int)", 100).await.unwrap();
+    writer.run("INSERT INTO t VALUES (1)", 100).await.unwrap();
+
+    let reader = PgConnection::connect(
+        &ConnectionProfile {
+            read_only: true,
+            ..profile
+        },
+        Some("postgres"),
+    )
+    .await
+    .unwrap();
+
+    // Session settings and prepared statements look harmless to the
+    // analyzer; the write they smuggle in must still be refused.
+    reader
+        .run("SET default_transaction_read_only = off", 100)
+        .await
+        .unwrap();
+    reader
+        .run("PREPARE wipe AS DELETE FROM t", 100)
+        .await
+        .unwrap();
+    let refused = reader.run("EXECUTE wipe", 100).await.unwrap_err();
+    assert!(
+        matches!(&refused, QueryError::Database { code, .. } if code == "25006"),
+        "{refused:?}"
+    );
+
+    let rows = reader.run("SELECT id FROM t", 100).await.unwrap();
+    assert_eq!(rows.rows, [[Some("1".to_string())]]);
+}
+
+#[tokio::test]
+#[ignore = "needs Docker (testcontainers)"]
+async fn explicit_transaction_control_is_refused_so_runs_never_commit_user_work() {
+    let (_pg, profile) = start_postgres().await;
+    let conn = PgConnection::connect(&profile, Some("postgres"))
+        .await
+        .unwrap();
+
+    for sql in [
+        "BEGIN",
+        "start transaction read write",
+        "COMMIT",
+        "ROLLBACK",
+    ] {
+        let refused = conn.run(sql, 100).await.unwrap_err();
+        assert_eq!(refused, QueryError::TransactionControl, "{sql}");
+    }
+}

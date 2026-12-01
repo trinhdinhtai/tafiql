@@ -62,3 +62,4 @@ error-position = ở dòng { $line }, cột { $column }
 error-hint = Gợi ý: { $hint }
 error-connection-lost = Mất kết nối. Hãy kết nối lại để tiếp tục. ({ $detail })
 error-raw = { $text }
+error-transaction-control = Chưa hỗ trợ BEGIN, COMMIT và ROLLBACK: mỗi câu lệnh tự chạy và tự commit.

@@ -9,8 +9,10 @@
 /// What a statement does to the database.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum StatementKind {
-    /// Anything else: transaction control, SET, empty input.
+    /// Anything else: SET, PREPARE, LISTEN, empty input.
     Other,
+    /// Transaction control: BEGIN, COMMIT, ROLLBACK, SAVEPOINT, ...
+    Transaction,
     /// Reads data only: SELECT, VALUES, TABLE, SHOW, EXPLAIN (without ANALYZE).
     Query,
     /// Modifies rows: INSERT, UPDATE, DELETE, MERGE, COPY; also DO and CALL,
@@ -37,8 +39,7 @@ pub fn classify(sql: &str) -> StatementKind {
 /// CURSOR FOR`, so its rows can be fetched a window at a time.
 pub(crate) fn is_cursor_query(sql: &str) -> bool {
     let tokens = tokenize(sql);
-    let first = tokens.iter().find(|t| **t != Token::Open);
-    matches!(first, Some(Token::Word(w)) if matches!(w.as_str(), "SELECT" | "WITH" | "VALUES" | "TABLE"))
+    matches!(leading(&tokens).first(), Some(Token::Word(w)) if matches!(w.as_str(), "SELECT" | "WITH" | "VALUES" | "TABLE"))
         && classify_tokens(&tokens) == StatementKind::Query
 }
 
@@ -50,12 +51,17 @@ enum Token {
     Close,
 }
 
-fn classify_tokens(tokens: &[Token]) -> StatementKind {
+/// The tokens from the first word on, past any opening parentheses.
+fn leading(tokens: &[Token]) -> &[Token] {
     let start = tokens
         .iter()
         .position(|t| *t != Token::Open)
         .unwrap_or(tokens.len());
-    let rest = &tokens[start..];
+    &tokens[start..]
+}
+
+fn classify_tokens(tokens: &[Token]) -> StatementKind {
+    let rest = leading(tokens);
     let Some(Token::Word(first)) = rest.first() else {
         return StatementKind::Other;
     };
@@ -63,15 +69,20 @@ fn classify_tokens(tokens: &[Token]) -> StatementKind {
         "WITH" => classify_with(&rest[1..]),
         "EXPLAIN" => classify_explain(&rest[1..]),
         "SELECT" if has_top_level_word(rest, "INTO") => StatementKind::Ddl,
+        "PREPARE" if rest.get(1) == Some(&Token::Word("TRANSACTION".into())) => {
+            StatementKind::Transaction
+        }
         keyword => kind_of_keyword(keyword),
     }
 }
 
 /// A CTE statement is as dangerous as the strongest statement it holds:
 /// each CTE body (the word after an opening parenthesis) and the main
-/// statement at depth 0.
+/// statement at depth 0. A top-level INTO that belongs to no INSERT or
+/// MERGE is SELECT INTO, which creates a table.
 fn classify_with(tokens: &[Token]) -> StatementKind {
     let mut kind = StatementKind::Query;
+    let (mut select_into, mut inserts) = (false, false);
     let mut depth = 0usize;
     let mut after_open = false;
     for token in tokens {
@@ -83,6 +94,10 @@ fn classify_with(tokens: &[Token]) -> StatementKind {
             }
             Token::Close => depth = depth.saturating_sub(1),
             Token::Word(word) if after_open || depth == 0 => {
+                if depth == 0 {
+                    select_into |= word == "INTO";
+                    inserts |= word == "INSERT" || word == "MERGE";
+                }
                 let word_kind = kind_of_keyword(word);
                 if word_kind != StatementKind::Other {
                     kind = kind.max(word_kind);
@@ -91,6 +106,9 @@ fn classify_with(tokens: &[Token]) -> StatementKind {
             Token::Word(_) => {}
         }
         after_open = false;
+    }
+    if select_into && !inserts {
+        kind = kind.max(StatementKind::Ddl);
     }
     kind
 }
@@ -143,6 +161,9 @@ fn has_top_level_word(tokens: &[Token], needle: &str) -> bool {
 
 fn kind_of_keyword(keyword: &str) -> StatementKind {
     match keyword {
+        "BEGIN" | "START" | "COMMIT" | "END" | "ROLLBACK" | "ABORT" | "SAVEPOINT" | "RELEASE" => {
+            StatementKind::Transaction
+        }
         "SELECT" | "VALUES" | "TABLE" | "SHOW" | "EXPLAIN" => StatementKind::Query,
         "INSERT" | "UPDATE" | "DELETE" | "MERGE" | "COPY" | "DO" | "CALL" => StatementKind::Dml,
         "CREATE" | "ALTER" | "DROP" | "TRUNCATE" | "GRANT" | "REVOKE" | "COMMENT" | "REINDEX"
