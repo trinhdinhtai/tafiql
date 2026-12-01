@@ -7,6 +7,7 @@ mod i18n;
 mod message;
 mod profile_panel;
 mod query_panel;
+mod result_list;
 mod text_input;
 mod theme;
 
