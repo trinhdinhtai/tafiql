@@ -143,7 +143,8 @@ impl PgConnection {
 
 impl Connection for PgConnection {
     async fn run(&self, sql: &str, row_cap: usize) -> Result<QueryResult, QueryError> {
-        let sql = sql.trim().trim_end_matches(';').trim_end();
+        // Only the end is trimmed: error positions count from the text as typed.
+        let sql = sql.trim_end().trim_end_matches(';').trim_end();
         let kind = classify(sql);
         if self.read_only && kind.modifies_data() {
             return Err(QueryError::ReadOnly { kind });

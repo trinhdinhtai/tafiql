@@ -256,3 +256,29 @@ async fn a_read_only_profile_is_backed_by_a_read_only_session_on_the_server() {
         "{refused:?}"
     );
 }
+
+#[tokio::test]
+#[ignore = "needs Docker (testcontainers)"]
+async fn error_positions_count_from_the_text_as_typed_including_leading_lines() {
+    let (_pg, profile) = start_postgres().await;
+    let conn = PgConnection::connect(&profile, Some("postgres"))
+        .await
+        .unwrap();
+
+    // "nope" starts at character 19: two newlines, two spaces, then
+    // "SELECT * FROM " (14 characters).
+    let error = conn
+        .run("\n\n  SELECT * FROM nope;\n", 100)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            QueryError::Database {
+                position: Some(19),
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+}
