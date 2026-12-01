@@ -7,7 +7,10 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gpui::{actions, div, prelude::*, px, App, Context, Entity, KeyBinding, Task, Window};
+use gpui::{
+    actions, div, prelude::*, px, Animation, AnimationExt, App, Context, Entity, KeyBinding, Task,
+    Window,
+};
 use gpui_tokio_bridge::Tokio;
 use tafiql_core::{line_and_column, QueryError, QueryResult, StatementKind, DEFAULT_ROW_CAP};
 
@@ -28,24 +31,33 @@ pub fn bind_keys(cx: &mut App) {
     ]);
 }
 
-enum RunState {
+/// What the last finished run produced.
+enum Outcome {
     Idle,
-    Running,
     Done {
         result: Arc<QueryResult>,
         elapsed: Duration,
-        /// The rows, for statements that return columns.
-        list: Option<Entity<ResultList>>,
     },
     /// One message per line: the error, then where, then any hint.
     Failed(Vec<Message>),
 }
 
+/// A run shorter than this never shows a loading indicator: flashing one
+/// for a 3 ms query is flicker, not feedback.
+const LOADING_DELAY: Duration = Duration::from_millis(150);
+
 pub struct QueryPanel {
     profiles: Entity<ProfilePanel>,
     editor: Entity<TextInput>,
-    state: RunState,
+    outcome: Outcome,
+    /// The rows of the last result that had columns. Kept while the next
+    /// statement runs, so the area never empties and refills.
+    list: Option<Entity<ResultList>>,
+    running: bool,
+    /// The run outlasted [`LOADING_DELAY`]: show the loading indicator.
+    slow: bool,
     _run_task: Option<Task<()>>,
+    _slow_task: Option<Task<()>>,
 }
 
 impl QueryPanel {
@@ -53,13 +65,17 @@ impl QueryPanel {
         Self {
             profiles,
             editor: cx.new(|cx| TextInput::new("editor-placeholder", cx).multiline()),
-            state: RunState::Idle,
+            outcome: Outcome::Idle,
+            list: None,
+            running: false,
+            slow: false,
             _run_task: None,
+            _slow_task: None,
         }
     }
 
     fn run(&mut self, _: &RunQuery, _: &mut Window, cx: &mut Context<Self>) {
-        if matches!(self.state, RunState::Running) {
+        if self.running {
             return;
         }
         let sql = self.editor.read(cx).text().to_string();
@@ -67,12 +83,24 @@ impl QueryPanel {
             return;
         }
         let Some(connection) = self.profiles.read(cx).connection() else {
-            self.state = RunState::Failed(vec![Message::new("error-not-connected")]);
+            self.outcome = Outcome::Failed(vec![Message::new("error-not-connected")]);
+            self.list = None;
             cx.notify();
             return;
         };
 
-        self.state = RunState::Running;
+        self.running = true;
+        self.slow = false;
+        self._slow_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(LOADING_DELAY).await;
+            this.update(cx, |this, cx| {
+                if this.running {
+                    this.slow = true;
+                    cx.notify();
+                }
+            })
+            .ok();
+        }));
         let running = Tokio::spawn(cx, {
             let sql = sql.clone();
             async move {
@@ -84,24 +112,26 @@ impl QueryPanel {
         self._run_task = Some(cx.spawn(async move |this, cx| {
             let outcome = running.await;
             this.update(cx, |this, cx| {
-                this.state = match outcome {
-                    Ok((Ok(result), elapsed)) => {
-                        let result = Arc::new(result);
-                        let list = (!result.columns.is_empty()).then(|| {
-                            let result = result.clone();
-                            cx.new(|cx| ResultList::new(result, elapsed, cx))
-                        });
-                        RunState::Done {
-                            result,
-                            elapsed,
-                            list,
+                this.running = false;
+                this.slow = false;
+                this._slow_task = None;
+                // The old rows are swapped out only now, in one step.
+                this.list = None;
+                this.outcome =
+                    match outcome {
+                        Ok((Ok(result), elapsed)) => {
+                            let result = Arc::new(result);
+                            if !result.columns.is_empty() {
+                                let result = result.clone();
+                                this.list = Some(cx.new(|cx| ResultList::new(result, elapsed, cx)));
+                            }
+                            Outcome::Done { result, elapsed }
                         }
-                    }
-                    Ok((Err(e), _)) => RunState::Failed(query_error(&e, &sql)),
-                    Err(e) => RunState::Failed(vec![
-                        Message::new("error-connection-lost").arg("detail", e)
-                    ]),
-                };
+                        Ok((Err(e), _)) => Outcome::Failed(query_error(&e, &sql)),
+                        Err(e) => Outcome::Failed(vec![
+                            Message::new("error-connection-lost").arg("detail", e)
+                        ]),
+                    };
                 cx.notify();
             })
             .ok();
@@ -117,26 +147,25 @@ impl QueryPanel {
                 .text_color(color)
                 .child(text)
         };
-        let mut summary = div().flex().flex_col().gap_1().min_w_0();
-        match &self.state {
-            RunState::Idle => {
+        // While a statement runs, the previous outcome stays, dimmed.
+        let mut summary = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .min_w_0()
+            .when(self.running, |this| this.opacity(DIMMED));
+        match &self.outcome {
+            Outcome::Idle => {
                 summary = summary.child(line(i18n.tr("result-idle"), theme.muted_foreground))
             }
-            RunState::Running => {
-                summary = summary.child(line(i18n.tr("result-running"), theme.warning))
-            }
-            RunState::Failed(messages) => {
+            Outcome::Failed(messages) => {
                 for message in messages {
                     summary = summary.child(line(message.render(i18n), theme.danger));
                 }
             }
             // Rows carry their own summary bar.
-            RunState::Done { list: Some(_), .. } => {}
-            RunState::Done {
-                result,
-                elapsed,
-                list: None,
-            } => {
+            Outcome::Done { .. } if self.list.is_some() => {}
+            Outcome::Done { result, elapsed } => {
                 let text = match result.rows_affected {
                     Some(count) => Message::new("result-affected").arg("count", count),
                     None => Message::new("result-done"),
@@ -149,19 +178,77 @@ impl QueryPanel {
         summary
     }
 
-    fn result_list(&self) -> Option<Entity<ResultList>> {
-        match &self.state {
-            RunState::Done { list, .. } => list.clone(),
-            _ => None,
+    /// The rows (dimmed while the next statement runs), with the loading
+    /// indicator centered over them once a run is slow.
+    fn render_results(&self, theme: &Theme) -> Option<impl IntoElement> {
+        if self.list.is_none() && !self.slow {
+            return None;
         }
+        Some(
+            div()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .children(self.list.clone().map(|list| {
+                    div()
+                        .size_full()
+                        .when(self.running, |this| this.opacity(DIMMED))
+                        .child(list)
+                }))
+                .when(self.slow, |this| {
+                    this.child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .size_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(loading_dots(theme)),
+                    )
+                }),
+        )
     }
+}
+
+/// How faded the previous outcome is while the next statement runs.
+const DIMMED: f32 = 0.45;
+
+/// Three dots pulsing in turn: the loading indicator.
+fn loading_dots(theme: &Theme) -> impl IntoElement {
+    const CYCLE: Duration = Duration::from_millis(900);
+    div()
+        .flex()
+        .gap_1p5()
+        .px_3()
+        .py_2()
+        .rounded_md()
+        .bg(theme.panel)
+        .border_1()
+        .border_color(theme.border)
+        .children((0..3usize).map(|dot| {
+            div()
+                .size(px(8.))
+                .rounded_full()
+                .bg(theme.muted_foreground)
+                .with_animation(
+                    ("loading-dot", dot),
+                    Animation::new(CYCLE).repeat(),
+                    move |this, progress| {
+                        // Each dot peaks a third of a cycle after the last.
+                        let phase = (progress - dot as f32 / 3.).rem_euclid(1.);
+                        this.opacity(0.25 + 0.75 * (1. - (phase * 2. - 1.).abs()))
+                    },
+                )
+        }))
 }
 
 impl Render for QueryPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::from_appearance(window.appearance());
         let i18n = cx.global::<I18n>().clone();
-        let running = matches!(self.state, RunState::Running);
+        let running = self.running;
 
         div()
             .flex()
@@ -197,10 +284,7 @@ impl Render for QueryPanel {
                     ),
             )
             .child(self.render_summary(&i18n, &theme))
-            .children(
-                self.result_list()
-                    .map(|list| div().flex_1().min_h_0().child(list)),
-            )
+            .children(self.render_results(&theme))
     }
 }
 

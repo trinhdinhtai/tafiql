@@ -50,7 +50,6 @@ editor-placeholder = Gõ câu SELECT rồi nhấn Ctrl+Enter để chạy.
 action-run = Chạy
 run-hint = Ctrl+Enter
 result-idle = Chạy một truy vấn để xem các dòng ở đây.
-result-running = Đang chạy…
 result-affected = { $count } dòng bị ảnh hưởng · { $ms } ms
 result-done = Đã thực thi câu lệnh · { $ms } ms
 error-not-connected = Hãy kết nối tới một profile trước khi chạy truy vấn.

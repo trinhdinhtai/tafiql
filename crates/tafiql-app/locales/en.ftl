@@ -50,7 +50,6 @@ editor-placeholder = Type a SELECT and press Ctrl+Enter to run it.
 action-run = Run
 run-hint = Ctrl+Enter
 result-idle = Run a query to see its rows here.
-result-running = Running…
 result-affected = { $count } rows affected · { $ms } ms
 result-done = Statement executed · { $ms } ms
 error-not-connected = Connect to a profile before running a query.
