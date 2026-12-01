@@ -180,10 +180,11 @@ impl PgConnection {
         if self.read_only && kind.modifies_data() {
             return Err(QueryError::ReadOnly { kind });
         }
-        let mut client = self.client.lock().await;
+        let client = self.client.lock().await;
 
-        // Preparing first proves the text is exactly one statement and
-        // yields its columns without running it.
+        // Preparing first proves the text is exactly one statement (so it is
+        // safe to splice into the batches below) and yields its columns
+        // without running it. Everything after it is one round trip.
         let statement = client.prepare(sql).await.map_err(|e| query_error(e, 0))?;
         let column_types: Vec<String> = statement
             .columns()
@@ -202,15 +203,7 @@ impl PgConnection {
             // Profile they run inside a READ ONLY transaction, so no session
             // setting or prepared statement can smuggle a write through.
             let messages = if self.read_only {
-                let tx = client
-                    .build_transaction()
-                    .read_only(true)
-                    .start()
-                    .await
-                    .map_err(|e| query_error(e, 0))?;
-                let messages = tx.simple_query(sql).await.map_err(|e| query_error(e, 0))?;
-                tx.commit().await.map_err(|e| query_error(e, 0))?;
-                messages
+                in_transaction(&client, true, "", sql, "").await?
             } else {
                 client
                     .simple_query(sql)
@@ -218,12 +211,16 @@ impl PgConnection {
                     .map_err(|e| query_error(e, 0))?
             };
             let (rows, truncated) = capped_rows(&messages, row_cap);
+            // The statement's own completion: after BEGIN's when wrapped.
             let rows_affected = (kind == StatementKind::Dml)
                 .then(|| {
-                    messages.iter().find_map(|m| match m {
-                        SimpleQueryMessage::CommandComplete(n) => Some(*n),
-                        _ => None,
-                    })
+                    messages
+                        .iter()
+                        .filter_map(|m| match m {
+                            SimpleQueryMessage::CommandComplete(n) => Some(*n),
+                            _ => None,
+                        })
+                        .nth(usize::from(self.read_only))
                 })
                 .flatten();
             return Ok(QueryResult {
@@ -237,22 +234,15 @@ impl PgConnection {
 
         // Rows come back as text through a cursor in the simple protocol,
         // and only `row_cap + 1` of them ever cross the wire.
-        let declare = format!("DECLARE tafiql_cursor NO SCROLL CURSOR FOR {sql}");
-        let offset = (declare.len() - sql.len()) as u32;
-        let tx = client
-            .build_transaction()
-            .read_only(self.read_only)
-            .start()
-            .await
-            .map_err(|e| query_error(e, 0))?;
-        tx.simple_query(&declare)
-            .await
-            .map_err(|e| query_error(e, offset))?;
-        let messages = tx
-            .simple_query(&format!("FETCH FORWARD {} FROM tafiql_cursor", row_cap + 1))
-            .await
-            .map_err(|e| query_error(e, 0))?;
-        tx.commit().await.map_err(|e| query_error(e, 0))?;
+        let fetch = format!("; FETCH FORWARD {} FROM tafiql_cursor", row_cap + 1);
+        let messages = in_transaction(
+            &client,
+            self.read_only,
+            "DECLARE tafiql_cursor NO SCROLL CURSOR FOR ",
+            sql,
+            &fetch,
+        )
+        .await?;
 
         let (rows, truncated) = capped_rows(&messages, row_cap);
         Ok(QueryResult {
@@ -262,6 +252,37 @@ impl PgConnection {
             truncated,
             rows_affected: None,
         })
+    }
+}
+
+/// Run `before` + `sql` + `after` inside BEGIN … COMMIT as a single
+/// simple-query message: one round trip however many statements it holds.
+/// `sql` must already be proven a single statement. If anything fails, the
+/// server skips the rest of the batch and the aborted transaction is rolled
+/// back.
+async fn in_transaction(
+    client: &Client,
+    read_only: bool,
+    before: &str,
+    sql: &str,
+    after: &str,
+) -> Result<Vec<SimpleQueryMessage>, QueryError> {
+    let begin = if read_only {
+        "BEGIN READ ONLY; "
+    } else {
+        "BEGIN; "
+    };
+    let prefix = format!("{begin}{before}");
+    let batch = format!("{prefix}{sql}{after}; COMMIT");
+    match client.simple_query(&batch).await {
+        Ok(messages) => Ok(messages),
+        Err(e) => {
+            // Leave no aborted transaction behind; nothing to do if the
+            // connection itself is gone.
+            client.batch_execute("ROLLBACK").await.ok();
+            // Positions count from the user's statement, not the batch.
+            Err(query_error(e, prefix.chars().count() as u32))
+        }
     }
 }
 
