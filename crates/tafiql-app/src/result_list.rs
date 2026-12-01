@@ -2,11 +2,12 @@
 //! Grid lands (T5).
 //!
 //! An IDE-style list per the design guides for dense data: a summary bar
-//! (row count, time, truncation), a two-tier header (name, then type), a
-//! row-number gutter, a faint full grid, comparable numbers right-aligned,
-//! and one fixed lane per column shared by the header and every row. Both
-//! axes get an always-visible, draggable scrollbar (gpui draws none). A cell
-//! can be selected with the mouse or the arrow keys and copied with Ctrl+C.
+//! (row count, time, truncation), a one-line header (name, then its type),
+//! a row-number gutter pinned while columns scroll sideways, a faint full
+//! grid, comparable numbers right-aligned, and one fixed lane per column
+//! shared by the header and every row. Both axes get an always-visible,
+//! draggable scrollbar (gpui draws none). A cell can be selected with the
+//! mouse or the arrow keys and copied with Ctrl+C.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,7 +15,7 @@ use std::time::Duration;
 use gpui::{
     actions, div, point, prelude::*, px, uniform_list, App, ClipboardItem, Context, FocusHandle,
     Focusable, FontWeight, KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels,
-    ScrollHandle, ScrollStrategy, SharedString, UniformListScrollHandle, Window,
+    ScrollHandle, ScrollStrategy, ScrollWheelEvent, SharedString, UniformListScrollHandle, Window,
 };
 use tafiql_core::QueryResult;
 
@@ -41,8 +42,7 @@ pub fn bind_keys(cx: &mut App) {
 
 /// Compact table row (design guides, "Density tiers": tables ~26px).
 const ROW_HEIGHT: f32 = 26.;
-/// Two tiers: column name over column type.
-const HEADER_HEIGHT: f32 = 42.;
+const HEADER_HEIGHT: f32 = 30.;
 const TEXT_SIZE: f32 = 12.;
 const TYPE_TEXT_SIZE: f32 = 11.;
 /// Advance of one monospace character at [`TEXT_SIZE`].
@@ -59,6 +59,9 @@ const NULL_LABEL: &str = "NULL";
 const SCROLLBAR: f32 = 10.;
 const THUMB_INSET: f32 = 2.;
 const MIN_THUMB: f32 = 24.;
+/// The pinned gutter's right rule: heavier than the grid, so the fixed part
+/// reads as fixed while columns slide beneath it.
+const GUTTER_RULE: f32 = 2.;
 
 struct ColumnLayout {
     width: f32,
@@ -69,9 +72,11 @@ struct ColumnLayout {
 
 /// Column lanes for one result, measured once when the result arrives.
 struct ResultLayout {
+    /// Width of the pinned row-number gutter, rule included.
     gutter: f32,
     columns: Vec<ColumnLayout>,
-    total: f32,
+    /// Width of all data columns together (the gutter excluded).
+    data_width: f32,
 }
 
 impl ResultLayout {
@@ -93,27 +98,33 @@ impl ResultLayout {
                     })
                     .max()
                     .unwrap_or(0);
-                let widest = widest_value
-                    .max(name.chars().count())
-                    .max(type_name.chars().count());
+                // The heading is the name, a space, then the type.
+                let heading = name.chars().count() + 1 + type_name.chars().count();
                 let mut values = sample.clone().filter_map(|row| result.rows.get(row, col));
                 let numeric = !boolean
                     && values.clone().next().is_some()
                     && values.all(|value| value.parse::<f64>().is_ok());
                 ColumnLayout {
-                    width: chars_to_width(widest).clamp(MIN_COLUMN_WIDTH, MAX_COLUMN_WIDTH),
+                    width: chars_to_width(widest_value.max(heading))
+                        .clamp(MIN_COLUMN_WIDTH, MAX_COLUMN_WIDTH),
                     numeric,
                     boolean,
                 }
             })
             .collect();
-        let gutter = chars_to_width(result.rows.len().max(1).to_string().len());
-        let total = gutter + columns.iter().map(|c| c.width).sum::<f32>();
+        let gutter = chars_to_width(result.rows.len().max(1).to_string().len()) + GUTTER_RULE;
+        let data_width = columns.iter().map(|c| c.width).sum::<f32>();
         Self {
             gutter,
             columns,
-            total,
+            data_width,
         }
+    }
+
+    /// Where column `col` starts and ends within the data columns.
+    fn column_span(&self, col: usize) -> (f32, f32) {
+        let start: f32 = self.columns[..col].iter().map(|c| c.width).sum();
+        (start, start + self.columns[col].width)
     }
 }
 
@@ -175,7 +186,13 @@ pub struct ResultList {
     /// says so instead of offering to copy again.
     copied: bool,
     rows_scroll: UniformListScrollHandle,
-    columns_scroll: ScrollHandle,
+    /// Records the bounds of the header's data region: the viewport the
+    /// columns slide through.
+    columns_clip: ScrollHandle,
+    /// How far the data columns are scrolled sideways. Owned here rather
+    /// than by a scroll container so the pinned gutter, header and rows
+    /// move together in the same frame.
+    h_offset: f32,
     drag: Option<Drag>,
     focus_handle: FocusHandle,
 }
@@ -189,7 +206,8 @@ impl ResultList {
             selected: None,
             copied: false,
             rows_scroll: UniformListScrollHandle::new(),
-            columns_scroll: ScrollHandle::new(),
+            columns_clip: ScrollHandle::new(),
+            h_offset: 0.,
             drag: None,
             focus_handle: cx.focus_handle().tab_stop(true),
         }
@@ -202,6 +220,7 @@ impl ResultList {
     }
 
     /// Move the selection; the first arrow press selects the first cell.
+    /// The view follows it on both axes.
     fn move_selection(&mut self, rows: isize, cols: isize, cx: &mut Context<Self>) {
         if self.result.rows.is_empty() {
             return;
@@ -223,6 +242,13 @@ impl ResultList {
             ScrollStrategy::Top
         };
         self.rows_scroll.scroll_to_item(row, strategy);
+        let (start, end) = self.layout.column_span(col);
+        let viewport = self.data_viewport();
+        if start < self.h_offset {
+            self.scroll_to(Axis::Horizontal, start);
+        } else if viewport > 0. && end > self.h_offset + viewport {
+            self.scroll_to(Axis::Horizontal, end - viewport);
+        }
         self.select(row, col, cx);
     }
 
@@ -275,15 +301,20 @@ impl ResultList {
         self.rows_scroll.0.borrow().base_handle.clone()
     }
 
+    /// Width available to the data columns, beside the pinned gutter, as
+    /// measured on the header's clip region in the last layout.
+    fn data_viewport(&self) -> f32 {
+        f32::from(self.columns_clip.bounds().size.width)
+    }
+
+    fn max_h_offset(&self) -> f32 {
+        (self.layout.data_width - self.data_viewport()).max(0.)
+    }
+
     fn thumb(&self, axis: Axis) -> Option<Thumb> {
         match axis {
             Axis::Horizontal => {
-                let handle = &self.columns_scroll;
-                Thumb::compute(
-                    f32::from(handle.bounds().size.width),
-                    f32::from(handle.max_offset().width),
-                    -f32::from(handle.offset().x),
-                )
+                Thumb::compute(self.data_viewport(), self.max_h_offset(), self.h_offset)
             }
             Axis::Vertical => {
                 let handle = self.rows_handle();
@@ -298,13 +329,10 @@ impl ResultList {
 
     /// Scroll `axis` so that `scrolled` content pixels are hidden before the
     /// viewport.
-    fn scroll_to(&self, axis: Axis, scrolled: f32) {
+    fn scroll_to(&mut self, axis: Axis, scrolled: f32) {
         match axis {
             Axis::Horizontal => {
-                let handle = &self.columns_scroll;
-                let max = f32::from(handle.max_offset().width);
-                let y = handle.offset().y;
-                handle.set_offset(point(px(-scrolled.clamp(0., max)), y));
+                self.h_offset = scrolled.clamp(0., self.max_h_offset());
             }
             Axis::Vertical => {
                 let handle = self.rows_handle();
@@ -313,6 +341,22 @@ impl ResultList {
                 handle.set_offset(point(x, px(-scrolled.clamp(0., max))));
             }
         }
+    }
+
+    /// Horizontal wheel motion (Shift+wheel on Windows) scrolls columns;
+    /// the row list handles vertical motion itself.
+    fn on_scroll_wheel(
+        &mut self,
+        event: &ScrollWheelEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let delta = event.delta.pixel_delta(window.line_height());
+        if delta.x != px(0.) {
+            self.scroll_to(Axis::Horizontal, self.h_offset - f32::from(delta.x));
+        }
+        // Keep both scrollbars in step with the wheel.
+        cx.notify();
     }
 
     fn start_drag(&mut self, axis: Axis, pointer: f32, cx: &mut Context<Self>) {
@@ -343,14 +387,27 @@ impl ResultList {
             Axis::Horizontal => f32::from(event.position.x),
             Axis::Vertical => f32::from(event.position.y),
         };
-        let scrolled = drag.scrolled_start + (pointer - drag.pointer_start) * drag.scale;
-        self.scroll_to(drag.axis, scrolled);
+        let (axis, scrolled) = (
+            drag.axis,
+            drag.scrolled_start + (pointer - drag.pointer_start) * drag.scale,
+        );
+        self.scroll_to(axis, scrolled);
         cx.notify();
     }
 
     fn end_drag(&mut self, cx: &mut Context<Self>) {
         if self.drag.take().is_some() {
             cx.notify();
+        }
+    }
+
+    /// Where a track starts in window coordinates: tracks span exactly the
+    /// viewport of the region they scroll.
+    fn track_origin(&self, axis: Axis) -> Pixels {
+        let bounds = self.rows_handle().bounds();
+        match axis {
+            Axis::Horizontal => self.columns_clip.bounds().origin.x,
+            Axis::Vertical => bounds.origin.y,
         }
     }
 
@@ -434,15 +491,6 @@ impl ResultList {
             .child(thumb_el)
     }
 
-    /// Where a track starts in window coordinates: tracks span exactly the
-    /// viewport of the region they scroll.
-    fn track_origin(&self, axis: Axis) -> Pixels {
-        match axis {
-            Axis::Horizontal => self.columns_scroll.bounds().origin.x,
-            Axis::Vertical => self.rows_handle().bounds().origin.y,
-        }
-    }
-
     // ---- rendering ---------------------------------------------------------
 
     fn render_bar(&self, i18n: &I18n, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
@@ -506,6 +554,38 @@ impl ResultList {
 
     fn render_header(&self, theme: &Theme) -> impl IntoElement {
         let layout = &self.layout;
+        let headings = self
+            .result
+            .columns
+            .iter()
+            .zip(&layout.columns)
+            .enumerate()
+            .map(|(col, (name, column))| {
+                let type_name = self.result.column_types.get(col).cloned();
+                lane(column.width, column.numeric)
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    // Headings sit over their values: numbers right, text left.
+                    .when(column.numeric, |this| this.justify_end())
+                    .border_r_1()
+                    .border_color(theme.grid_line)
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_color(theme.foreground)
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(SharedString::from(name.clone())),
+                    )
+                    .children(type_name.map(|type_name| {
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(TYPE_TEXT_SIZE))
+                            .text_color(theme.muted_foreground)
+                            .child(SharedString::from(type_name))
+                    }))
+            });
         div()
             .flex()
             .flex_none()
@@ -515,53 +595,54 @@ impl ResultList {
             .border_b_1()
             .border_color(theme.border)
             // The gutter heading stays empty: row numbers explain themselves.
+            .child(gutter_cell(layout.gutter, theme))
             .child(
-                lane(layout.gutter, true)
-                    .border_r_1()
-                    .border_color(theme.border),
-            )
-            .children(
-                self.result
-                    .columns
-                    .iter()
-                    .zip(&layout.columns)
-                    .enumerate()
-                    .map(|(col, (name, column))| {
-                        let type_name = self.result.column_types.get(col).cloned();
-                        lane(column.width, column.numeric)
-                            .flex()
-                            .flex_col()
-                            .justify_center()
-                            // Headings sit over their values: numbers right, text left.
-                            .when(column.numeric, |this| this.items_end())
-                            .border_r_1()
-                            .border_color(theme.grid_line)
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_color(theme.foreground)
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .child(SharedString::from(name.clone())),
-                            )
-                            .children(type_name.map(|type_name| {
-                                div()
-                                    .truncate()
-                                    .text_size(px(TYPE_TEXT_SIZE))
-                                    .text_color(theme.muted_foreground)
-                                    .child(SharedString::from(type_name))
-                            }))
-                    }),
+                sliding(self.h_offset, layout.data_width, headings)
+                    .id("columns-clip")
+                    .track_scroll(&self.columns_clip),
             )
     }
 
     fn render_rows(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
         let (result, layout, selected) = (self.result.clone(), self.layout.clone(), self.selected);
+        let h_offset = self.h_offset;
         let list = cx.entity().downgrade();
         let focus = self.focus_handle.clone();
-        uniform_list("result-rows", result.rows.len(), move |range, _, _| {
+        let mut rows = uniform_list("result-rows", result.rows.len(), move |range, _, _| {
             range
                 .map(|row| {
                     let row_selected = selected.is_some_and(|(r, _)| r == row);
+                    let cells = result.rows.row(row).zip(&layout.columns).enumerate().map(
+                        |(col, (value, column))| {
+                            let (list, focus) = (list.clone(), focus.clone());
+                            let cell_selected = selected == Some((row, col));
+                            lane(column.width, column.numeric)
+                                .id(("cell", row * layout.columns.len() + col))
+                                .relative()
+                                .flex()
+                                .items_center()
+                                .when(column.numeric, |this| this.justify_end())
+                                .border_r_1()
+                                .border_color(theme.grid_line)
+                                .child(cell_content(value, column, &theme))
+                                // An overlay, so selecting never shifts text.
+                                .when(cell_selected, |this| {
+                                    this.child(
+                                        div()
+                                            .absolute()
+                                            .top_0()
+                                            .left_0()
+                                            .size_full()
+                                            .border_1()
+                                            .border_color(theme.accent),
+                                    )
+                                })
+                                .on_click(move |_, window, cx| {
+                                    window.focus(&focus);
+                                    list.update(cx, |list, cx| list.select(row, col, cx)).ok();
+                                })
+                        },
+                    );
                     div()
                         .flex()
                         .w_full()
@@ -573,12 +654,8 @@ impl ResultList {
                             this.hover(|this| this.bg(theme.row_hover))
                         })
                         .child(
-                            lane(layout.gutter, true)
-                                .flex()
-                                .items_center()
+                            gutter_cell(layout.gutter, &theme)
                                 .justify_end()
-                                .border_r_1()
-                                .border_color(theme.border)
                                 .text_color(if row_selected {
                                     theme.accent
                                 } else {
@@ -586,43 +663,48 @@ impl ResultList {
                                 })
                                 .child(SharedString::from((row + 1).to_string())),
                         )
-                        .children(result.rows.row(row).zip(&layout.columns).enumerate().map(
-                            |(col, (value, column))| {
-                                let (list, focus) = (list.clone(), focus.clone());
-                                let cell_selected = selected == Some((row, col));
-                                lane(column.width, column.numeric)
-                                    .id(("cell", row * layout.columns.len() + col))
-                                    .relative()
-                                    .flex()
-                                    .items_center()
-                                    .when(column.numeric, |this| this.justify_end())
-                                    .border_r_1()
-                                    .border_color(theme.grid_line)
-                                    .child(cell_content(value, column, &theme))
-                                    // An overlay, so selecting never shifts text.
-                                    .when(cell_selected, |this| {
-                                        this.child(
-                                            div()
-                                                .absolute()
-                                                .top_0()
-                                                .left_0()
-                                                .size_full()
-                                                .border_1()
-                                                .border_color(theme.accent),
-                                        )
-                                    })
-                                    .on_click(move |_, window, cx| {
-                                        window.focus(&focus);
-                                        list.update(cx, |list, cx| list.select(row, col, cx)).ok();
-                                    })
-                            },
-                        ))
+                        .child(sliding(h_offset, layout.data_width, cells))
                 })
                 .collect()
         })
         .track_scroll(self.rows_scroll.clone())
-        .flex_1()
+        .flex_1();
+        // The list scrolls rows only; sideways motion belongs to the columns.
+        rows.style().restrict_scroll_to_axis = Some(true);
+        rows
     }
+}
+
+/// The pinned row-number cell: header-tinted, ruled off from the data.
+fn gutter_cell(width: f32, theme: &Theme) -> gpui::Div {
+    div()
+        .w(px(width))
+        .h_full()
+        .flex_none()
+        .flex()
+        .items_center()
+        .px_3()
+        .bg(theme.table_header)
+        .border_r(px(GUTTER_RULE))
+        .border_color(theme.border)
+}
+
+/// The data columns of one header or row, shifted by the horizontal scroll
+/// and clipped beside the gutter.
+fn sliding(
+    h_offset: f32,
+    data_width: f32,
+    lanes: impl IntoIterator<Item = impl IntoElement>,
+) -> gpui::Div {
+    div().flex_1().min_w_0().h_full().overflow_hidden().child(
+        div()
+            .relative()
+            .left(px(-h_offset))
+            .w(px(data_width))
+            .h_full()
+            .flex()
+            .children(lanes),
+    )
 }
 
 /// A value as text; NULL gets its own unmistakable look, and Postgres's
@@ -667,22 +749,13 @@ impl Render for ResultList {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::from_appearance(window.appearance());
         let i18n = cx.global::<I18n>().clone();
-        let total = self.layout.total;
 
         // Scrollbars read the last layout; the first frame has none yet.
-        if self.columns_scroll.bounds().size.width <= px(0.) {
+        if self.rows_handle().bounds().size.width <= px(0.) {
             cx.on_next_frame(window, |_, _, cx| cx.notify());
         }
-
-        let mut columns = div()
-            .id("result-columns")
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .overflow_x_scroll()
-            .track_scroll(&self.columns_scroll);
-        // Vertical wheel scrolls rows only; Shift+wheel scrolls columns.
-        columns.style().restrict_scroll_to_axis = Some(true);
+        // A resize can leave the columns scrolled past their end.
+        self.h_offset = self.h_offset.min(self.max_h_offset());
 
         div()
             .key_context(CONTEXT)
@@ -692,8 +765,7 @@ impl Render for ResultList {
             .on_action(cx.listener(Self::select_left))
             .on_action(cx.listener(Self::select_right))
             .on_action(cx.listener(Self::copy_cell))
-            // Keep the scrollbars in step with wheel scrolling and drags.
-            .on_scroll_wheel(cx.listener(|_, _, _, cx| cx.notify()))
+            .on_scroll_wheel(cx.listener(Self::on_scroll_wheel))
             .on_mouse_move(cx.listener(Self::on_drag_move))
             .on_mouse_up(
                 MouseButton::Left,
@@ -722,16 +794,14 @@ impl Render for ResultList {
                     .text_size(px(TEXT_SIZE))
                     .font_family("Consolas")
                     .child(
-                        columns.child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .h_full()
-                                .min_w_full()
-                                .w(px(total))
-                                .child(self.render_header(&theme))
-                                .child(self.render_rows(theme, cx)),
-                        ),
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .child(self.render_header(&theme))
+                            .child(self.render_rows(theme, cx)),
                     )
                     // The vertical bar runs beside the rows, below the header.
                     .child(
@@ -759,6 +829,16 @@ impl Render for ResultList {
                 div()
                     .flex()
                     .flex_none()
+                    // Under the pinned gutter: no track, the gutter's rule continues.
+                    .child(
+                        div()
+                            .w(px(self.layout.gutter))
+                            .h(px(SCROLLBAR))
+                            .bg(theme.table_header)
+                            .border_t_1()
+                            .border_r(px(GUTTER_RULE))
+                            .border_color(theme.border),
+                    )
                     .child(self.render_scrollbar(Axis::Horizontal, &theme, cx))
                     // The corner where the two bars meet.
                     .child(
