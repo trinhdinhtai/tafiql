@@ -4,10 +4,14 @@
 //! `Connection` trait live here so they are testable and benchmarkable
 //! without a window (ADR 0003).
 
+mod connection;
 mod profile;
 mod simulated_source;
 mod statement;
 
+pub use connection::{
+    ConnectError, Connection, PgConnection, QueryError, QueryResult, DEFAULT_ROW_CAP,
+};
 pub use profile::{
     default_profiles_path, ConnectionProfile, KeyringSecrets, ProfileStore, SecretStore, SslMode,
     StoreError,

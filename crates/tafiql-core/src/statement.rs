@@ -32,6 +32,15 @@ pub fn classify(sql: &str) -> StatementKind {
     classify_tokens(&tokenize(sql))
 }
 
+/// Whether `sql` is a read-only query PostgreSQL accepts in `DECLARE ...
+/// CURSOR FOR`, so its rows can be fetched a window at a time.
+pub(crate) fn is_cursor_query(sql: &str) -> bool {
+    let tokens = tokenize(sql);
+    let first = tokens.iter().find(|t| **t != Token::Open);
+    matches!(first, Some(Token::Word(w)) if matches!(w.as_str(), "SELECT" | "WITH" | "VALUES" | "TABLE"))
+        && classify_tokens(&tokens) == StatementKind::Query
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Token {
     /// A keyword or bare identifier, uppercased.

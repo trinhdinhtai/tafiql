@@ -1,0 +1,290 @@
+//! The `Connection` trait and its PostgreSQL implementation (ADR 0003).
+//!
+//! Every database capability flows through [`Connection`]; M1 ships one
+//! implementation, [`PgConnection`], on `tokio-postgres`. It must be driven
+//! from a tokio runtime: the app hosts one in the background (ADR 0002).
+
+use std::future::Future;
+use std::time::Duration;
+
+use tokio::sync::Mutex;
+use tokio_postgres::error::{ErrorPosition, SqlState};
+use tokio_postgres::{Client, SimpleQueryMessage};
+
+use crate::profile::{ConnectionProfile, SslMode};
+use crate::statement::{classify, is_cursor_query, StatementKind};
+
+/// How many rows a result shows before it is cut off as truncated.
+pub const DEFAULT_ROW_CAP: usize = 1000;
+
+/// The rows a statement returned, every cell as text (`None` is SQL NULL).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct QueryResult {
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<Option<String>>>,
+    /// More rows existed beyond the row cap; only the first ones are here.
+    pub truncated: bool,
+    /// For DML: how many rows the statement inserted, updated or deleted.
+    pub rows_affected: Option<u64>,
+}
+
+/// Why a connection could not be opened, in terms a user can act on.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ConnectError {
+    #[error("could not reach {host}:{port}: {detail}")]
+    Unreachable {
+        host: String,
+        port: u16,
+        detail: String,
+    },
+    #[error("authentication failed for user {user}: {detail}")]
+    AuthFailed { user: String, detail: String },
+    #[error("database {database} does not exist")]
+    UnknownDatabase { database: String },
+    #[error("TLS negotiation failed: {0}")]
+    Tls(String),
+    #[error("{0}")]
+    Other(String),
+}
+
+/// Why a statement did not run to completion.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum QueryError {
+    /// The server rejected or aborted the statement.
+    #[error("{message}")]
+    Database {
+        /// The SQLSTATE code, e.g. `42601` for a syntax error.
+        code: String,
+        message: String,
+        detail: Option<String>,
+        hint: Option<String>,
+        /// 1-based character offset into the statement, when Postgres reports one.
+        position: Option<u32>,
+    },
+    /// The connection dropped; reconnect to continue.
+    #[error("the connection was lost: {0}")]
+    ConnectionLost(String),
+}
+
+/// A live, authenticated session to a database.
+pub trait Connection: Send + Sync {
+    /// Run one statement and return at most `row_cap` of its rows.
+    fn run(
+        &self,
+        sql: &str,
+        row_cap: usize,
+    ) -> impl Future<Output = Result<QueryResult, QueryError>> + Send;
+}
+
+/// A [`Connection`] to PostgreSQL.
+pub struct PgConnection {
+    /// One statement at a time: a run owns the session for its duration.
+    client: Mutex<Client>,
+}
+
+impl PgConnection {
+    /// Open a connection described by `profile`. Must be called on a tokio
+    /// runtime, which then drives the connection in the background.
+    pub async fn connect(
+        profile: &ConnectionProfile,
+        password: Option<&str>,
+    ) -> Result<Self, ConnectError> {
+        let mut config = tokio_postgres::Config::new();
+        config
+            .host(&profile.host)
+            .port(profile.port)
+            .user(&profile.user)
+            .dbname(&profile.database)
+            .application_name("tafiql")
+            .connect_timeout(Duration::from_secs(10))
+            .ssl_mode(match profile.sslmode {
+                SslMode::Disable => tokio_postgres::config::SslMode::Disable,
+                SslMode::Prefer => tokio_postgres::config::SslMode::Prefer,
+                SslMode::Require => tokio_postgres::config::SslMode::Require,
+            });
+        if let Some(password) = password {
+            config.password(password);
+        }
+
+        // libpq semantics for prefer/require: encrypt, don't verify.
+        let tls = native_tls::TlsConnector::builder()
+            .danger_accept_invalid_certs(true)
+            .danger_accept_invalid_hostnames(true)
+            .build()
+            .map_err(|e| ConnectError::Tls(e.to_string()))?;
+        let tls = postgres_native_tls::MakeTlsConnector::new(tls);
+
+        let (client, connection) = config
+            .connect(tls)
+            .await
+            .map_err(|e| connect_error(profile, e))?;
+        tokio::spawn(connection);
+
+        Ok(Self {
+            client: Mutex::new(client),
+        })
+    }
+}
+
+impl Connection for PgConnection {
+    async fn run(&self, sql: &str, row_cap: usize) -> Result<QueryResult, QueryError> {
+        let sql = sql.trim().trim_end_matches(';').trim_end();
+        let mut client = self.client.lock().await;
+
+        // Preparing first proves the text is exactly one statement and
+        // yields its columns without running it.
+        let statement = client.prepare(sql).await.map_err(|e| query_error(e, 0))?;
+        let columns: Vec<String> = statement
+            .columns()
+            .iter()
+            .map(|c| c.name().to_string())
+            .collect();
+
+        if !is_cursor_query(sql) {
+            // DDL, DML and utility statements run as-is; their output
+            // (RETURNING, SHOW, EXPLAIN) is small by nature.
+            let messages = client
+                .simple_query(sql)
+                .await
+                .map_err(|e| query_error(e, 0))?;
+            let mut rows = text_rows(&messages);
+            let truncated = rows.len() > row_cap;
+            rows.truncate(row_cap);
+            let rows_affected = (classify(sql) == StatementKind::Dml)
+                .then(|| {
+                    messages.iter().find_map(|m| match m {
+                        SimpleQueryMessage::CommandComplete(n) => Some(*n),
+                        _ => None,
+                    })
+                })
+                .flatten();
+            return Ok(QueryResult {
+                columns,
+                rows,
+                truncated,
+                rows_affected,
+            });
+        }
+
+        // Rows come back as text through a cursor in the simple protocol,
+        // and only `row_cap + 1` of them ever cross the wire.
+        let declare = format!("DECLARE tafiql_cursor NO SCROLL CURSOR FOR {sql}");
+        let offset = (declare.len() - sql.len()) as u32;
+        let tx = client.transaction().await.map_err(|e| query_error(e, 0))?;
+        tx.simple_query(&declare)
+            .await
+            .map_err(|e| query_error(e, offset))?;
+        let messages = tx
+            .simple_query(&format!("FETCH FORWARD {} FROM tafiql_cursor", row_cap + 1))
+            .await
+            .map_err(|e| query_error(e, 0))?;
+        tx.commit().await.map_err(|e| query_error(e, 0))?;
+
+        let mut rows = text_rows(&messages);
+        let truncated = rows.len() > row_cap;
+        rows.truncate(row_cap);
+        Ok(QueryResult {
+            columns,
+            rows,
+            truncated,
+            rows_affected: None,
+        })
+    }
+}
+
+fn text_rows(messages: &[SimpleQueryMessage]) -> Vec<Vec<Option<String>>> {
+    messages
+        .iter()
+        .filter_map(|message| match message {
+            SimpleQueryMessage::Row(row) => Some(
+                (0..row.len())
+                    .map(|i| row.get(i).map(str::to_string))
+                    .collect(),
+            ),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Map a server or transport error; `offset` is how many characters of
+/// generated SQL precede the user's statement in what was sent.
+fn query_error(e: tokio_postgres::Error, offset: u32) -> QueryError {
+    match e.as_db_error() {
+        Some(db) => QueryError::Database {
+            code: db.code().code().to_string(),
+            message: db.message().to_string(),
+            detail: db.detail().map(str::to_string),
+            hint: db.hint().map(str::to_string),
+            position: match db.position() {
+                Some(ErrorPosition::Original(p)) if *p > offset => Some(p - offset),
+                _ => None,
+            },
+        },
+        None => QueryError::ConnectionLost(e.to_string()),
+    }
+}
+
+fn connect_error(profile: &ConnectionProfile, e: tokio_postgres::Error) -> ConnectError {
+    if let Some(db) = e.as_db_error() {
+        let code = db.code();
+        return if *code == SqlState::INVALID_PASSWORD
+            || *code == SqlState::INVALID_AUTHORIZATION_SPECIFICATION
+        {
+            ConnectError::AuthFailed {
+                user: profile.user.clone(),
+                detail: db.message().to_string(),
+            }
+        } else if *code == SqlState::INVALID_CATALOG_NAME {
+            ConnectError::UnknownDatabase {
+                database: profile.database.clone(),
+            }
+        } else {
+            ConnectError::Other(db.message().to_string())
+        };
+    }
+
+    let detail = error_chain(&e);
+    let mut source = std::error::Error::source(&e);
+    while let Some(err) = source {
+        if err.is::<std::io::Error>() {
+            return ConnectError::Unreachable {
+                host: profile.host.clone(),
+                port: profile.port,
+                detail,
+            };
+        }
+        if err.is::<native_tls::Error>() {
+            return ConnectError::Tls(detail);
+        }
+        source = err.source();
+    }
+    if detail.contains("timeout") || detail.contains("timed out") {
+        ConnectError::Unreachable {
+            host: profile.host.clone(),
+            port: profile.port,
+            detail,
+        }
+    } else if detail.contains("password missing") {
+        ConnectError::AuthFailed {
+            user: profile.user.clone(),
+            detail,
+        }
+    } else {
+        ConnectError::Other(detail)
+    }
+}
+
+/// The error and its causes, joined, so nothing actionable is dropped.
+fn error_chain(e: &dyn std::error::Error) -> String {
+    let mut text = e.to_string();
+    let mut source = e.source();
+    while let Some(err) = source {
+        let part = err.to_string();
+        if !text.contains(&part) {
+            text.push_str(": ");
+            text.push_str(&part);
+        }
+        source = err.source();
+    }
+    text
+}
