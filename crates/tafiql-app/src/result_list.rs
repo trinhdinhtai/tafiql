@@ -48,8 +48,6 @@ const TYPE_TEXT_SIZE: f32 = 11.;
 const CHAR_WIDTH: f32 = 7.2;
 /// Leading plus trailing cell inset.
 const CELL_INSET: f32 = 24.;
-/// Room for the ✓/✗ mark in front of a boolean.
-const BOOL_MARK: usize = 2;
 const MIN_COLUMN_WIDTH: f32 = 64.;
 const MAX_COLUMN_WIDTH: f32 = 360.;
 /// Rows sampled to size columns: representative, and cheap enough to run
@@ -89,7 +87,7 @@ impl ResultLayout {
                     .iter()
                     .map(|row| match row[col].as_deref() {
                         None => NULL_LABEL.len(),
-                        Some(_) if boolean => "false".len() + BOOL_MARK,
+                        Some(_) if boolean => "false".len(),
                         Some(text) => text.chars().count(),
                     })
                     .max()
@@ -626,7 +624,8 @@ impl ResultList {
     }
 }
 
-/// A value as text; NULL and booleans get their own unmistakable look.
+/// A value as text; NULL gets its own unmistakable look, and Postgres's
+/// `t`/`f` read as `true`/`false`.
 fn cell_content(value: Option<&str>, column: &ColumnLayout, theme: &Theme) -> gpui::Div {
     let content = div().truncate();
     match value {
@@ -635,18 +634,14 @@ fn cell_content(value: Option<&str>, column: &ColumnLayout, theme: &Theme) -> gp
             .italic()
             .text_color(theme.muted_foreground)
             .child(NULL_LABEL),
-        Some(text) if column.boolean => {
-            let (mark, word, color) = match text {
-                "t" => ("✓", "true", theme.success),
-                "f" => ("✗", "false", theme.muted_foreground),
-                other => ("", other, theme.foreground),
-            };
-            content
-                .flex()
-                .gap_1()
-                .child(div().text_color(color).child(mark))
-                .child(word.to_string())
-        }
+        Some(text) if column.boolean => content.child(
+            match text {
+                "t" => "true",
+                "f" => "false",
+                other => other,
+            }
+            .to_string(),
+        ),
         Some(text) => content.child(SharedString::from(text.to_string())),
     }
 }
