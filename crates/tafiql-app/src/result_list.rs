@@ -59,9 +59,6 @@ const NULL_LABEL: &str = "NULL";
 const SCROLLBAR: f32 = 10.;
 const THUMB_INSET: f32 = 2.;
 const MIN_THUMB: f32 = 24.;
-/// The pinned gutter's right rule: heavier than the grid, so the fixed part
-/// reads as fixed while columns slide beneath it.
-const GUTTER_RULE: f32 = 2.;
 
 struct ColumnLayout {
     width: f32,
@@ -72,7 +69,7 @@ struct ColumnLayout {
 
 /// Column lanes for one result, measured once when the result arrives.
 struct ResultLayout {
-    /// Width of the pinned row-number gutter, rule included.
+    /// Width of the pinned row-number gutter.
     gutter: f32,
     columns: Vec<ColumnLayout>,
     /// Width of all data columns together (the gutter excluded).
@@ -112,7 +109,7 @@ impl ResultLayout {
                 }
             })
             .collect();
-        let gutter = chars_to_width(result.rows.len().max(1).to_string().len()) + GUTTER_RULE;
+        let gutter = chars_to_width(result.rows.len().max(1).to_string().len());
         let data_width = columns.iter().map(|c| c.width).sum::<f32>();
         Self {
             gutter,
@@ -675,7 +672,7 @@ impl ResultList {
     }
 }
 
-/// The pinned row-number cell: header-tinted, ruled off from the data.
+/// The pinned row-number cell: header-tinted, ruled like any other column.
 fn gutter_cell(width: f32, theme: &Theme) -> gpui::Div {
     div()
         .w(px(width))
@@ -685,8 +682,8 @@ fn gutter_cell(width: f32, theme: &Theme) -> gpui::Div {
         .items_center()
         .px_3()
         .bg(theme.table_header)
-        .border_r(px(GUTTER_RULE))
-        .border_color(theme.border)
+        .border_r_1()
+        .border_color(theme.grid_line)
 }
 
 /// The data columns of one header or row, shifted by the horizontal scroll
@@ -836,8 +833,8 @@ impl Render for ResultList {
                             .h(px(SCROLLBAR))
                             .bg(theme.table_header)
                             .border_t_1()
-                            .border_r(px(GUTTER_RULE))
-                            .border_color(theme.border),
+                            .border_r_1()
+                            .border_color(theme.grid_line),
                     )
                     .child(self.render_scrollbar(Axis::Horizontal, &theme, cx))
                     // The corner where the two bars meet.
