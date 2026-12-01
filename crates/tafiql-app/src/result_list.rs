@@ -3,17 +3,17 @@
 //!
 //! An IDE-style list per the design guides for dense data: a summary bar
 //! (row count, time, truncation), a two-tier header (name, then type), a
-//! row-number gutter, hairline row separators, comparable numbers
-//! right-aligned, and one fixed lane per column shared by the header and
-//! every row. A cell can be selected with the mouse or the arrow keys and
-//! copied with Ctrl+C.
+//! row-number gutter, a faint full grid, comparable numbers right-aligned,
+//! and one fixed lane per column shared by the header and every row. Both
+//! axes get an always-visible, draggable scrollbar (gpui draws none). A cell
+//! can be selected with the mouse or the arrow keys and copied with Ctrl+C.
 
 use std::sync::Arc;
 
 use gpui::{
-    actions, div, prelude::*, px, transparent_black, uniform_list, App, ClipboardItem, Context,
-    FocusHandle, Focusable, FontWeight, KeyBinding, ScrollStrategy, SharedString,
-    UniformListScrollHandle, Window,
+    actions, div, point, prelude::*, px, uniform_list, App, ClipboardItem, Context, FocusHandle,
+    Focusable, FontWeight, KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels,
+    ScrollHandle, ScrollStrategy, SharedString, UniformListScrollHandle, Window,
 };
 use tafiql_core::QueryResult;
 
@@ -40,6 +40,8 @@ pub fn bind_keys(cx: &mut App) {
 
 /// Compact table row (design guides, "Density tiers": tables ~26px).
 const ROW_HEIGHT: f32 = 26.;
+/// Two tiers: column name over column type.
+const HEADER_HEIGHT: f32 = 42.;
 const TEXT_SIZE: f32 = 12.;
 const TYPE_TEXT_SIZE: f32 = 11.;
 /// Advance of one monospace character at [`TEXT_SIZE`].
@@ -54,6 +56,10 @@ const MAX_COLUMN_WIDTH: f32 = 360.;
 /// once per result.
 const SAMPLE_ROWS: usize = 200;
 const NULL_LABEL: &str = "NULL";
+/// Scrollbar track thickness and the thumb's inset within it.
+const SCROLLBAR: f32 = 10.;
+const THUMB_INSET: f32 = 2.;
+const MIN_THUMB: f32 = 24.;
 
 struct ColumnLayout {
     width: f32,
@@ -116,6 +122,50 @@ fn chars_to_width(chars: usize) -> f32 {
     chars as f32 * CHAR_WIDTH + CELL_INSET
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Axis {
+    Horizontal,
+    Vertical,
+}
+
+/// What one scrollbar shows, from the last layout of its scroll region.
+#[derive(Clone, Copy)]
+struct Thumb {
+    /// Offset of the thumb along the track.
+    start: f32,
+    len: f32,
+    /// Content pixels scrolled per track pixel dragged.
+    scale: f32,
+    /// How far the content is scrolled.
+    scrolled: f32,
+}
+
+impl Thumb {
+    /// `None` when everything fits and there is nothing to scroll.
+    fn compute(viewport: f32, max_scroll: f32, scrolled: f32) -> Option<Self> {
+        if viewport <= 0. || max_scroll < 1. {
+            return None;
+        }
+        let track = viewport;
+        let len = (viewport / (viewport + max_scroll) * track).clamp(MIN_THUMB.min(track), track);
+        let travel = (track - len).max(1.);
+        Some(Self {
+            start: (scrolled / max_scroll).clamp(0., 1.) * travel,
+            len,
+            scale: max_scroll / travel,
+            scrolled,
+        })
+    }
+}
+
+/// An in-progress scrollbar drag.
+struct Drag {
+    axis: Axis,
+    pointer_start: f32,
+    scrolled_start: f32,
+    scale: f32,
+}
+
 pub struct ResultList {
     result: Arc<QueryResult>,
     layout: Arc<ResultLayout>,
@@ -125,7 +175,9 @@ pub struct ResultList {
     /// The last copy succeeded and nothing changed since: the copy button
     /// says so instead of offering to copy again.
     copied: bool,
-    scroll: UniformListScrollHandle,
+    rows_scroll: UniformListScrollHandle,
+    columns_scroll: ScrollHandle,
+    drag: Option<Drag>,
     focus_handle: FocusHandle,
 }
 
@@ -137,7 +189,9 @@ impl ResultList {
             elapsed_ms,
             selected: None,
             copied: false,
-            scroll: UniformListScrollHandle::new(),
+            rows_scroll: UniformListScrollHandle::new(),
+            columns_scroll: ScrollHandle::new(),
+            drag: None,
             focus_handle: cx.focus_handle().tab_stop(true),
         }
     }
@@ -169,7 +223,7 @@ impl ResultList {
         } else {
             ScrollStrategy::Top
         };
-        self.scroll.scroll_to_item(row, strategy);
+        self.rows_scroll.scroll_to_item(row, strategy);
         self.select(row, col, cx);
     }
 
@@ -210,6 +264,182 @@ impl ResultList {
         self.copied = true;
         cx.notify();
     }
+
+    // ---- scrolling ---------------------------------------------------------
+
+    fn rows_handle(&self) -> ScrollHandle {
+        self.rows_scroll.0.borrow().base_handle.clone()
+    }
+
+    fn thumb(&self, axis: Axis) -> Option<Thumb> {
+        match axis {
+            Axis::Horizontal => {
+                let handle = &self.columns_scroll;
+                Thumb::compute(
+                    f32::from(handle.bounds().size.width),
+                    f32::from(handle.max_offset().width),
+                    -f32::from(handle.offset().x),
+                )
+            }
+            Axis::Vertical => {
+                let handle = self.rows_handle();
+                Thumb::compute(
+                    f32::from(handle.bounds().size.height),
+                    f32::from(handle.max_offset().height),
+                    -f32::from(handle.offset().y),
+                )
+            }
+        }
+    }
+
+    /// Scroll `axis` so that `scrolled` content pixels are hidden before the
+    /// viewport.
+    fn scroll_to(&self, axis: Axis, scrolled: f32) {
+        match axis {
+            Axis::Horizontal => {
+                let handle = &self.columns_scroll;
+                let max = f32::from(handle.max_offset().width);
+                let y = handle.offset().y;
+                handle.set_offset(point(px(-scrolled.clamp(0., max)), y));
+            }
+            Axis::Vertical => {
+                let handle = self.rows_handle();
+                let max = f32::from(handle.max_offset().height);
+                let x = handle.offset().x;
+                handle.set_offset(point(x, px(-scrolled.clamp(0., max))));
+            }
+        }
+    }
+
+    fn start_drag(&mut self, axis: Axis, pointer: f32, cx: &mut Context<Self>) {
+        if let Some(thumb) = self.thumb(axis) {
+            self.drag = Some(Drag {
+                axis,
+                pointer_start: pointer,
+                scrolled_start: thumb.scrolled,
+                scale: thumb.scale,
+            });
+            cx.notify();
+        }
+    }
+
+    /// A click on the track (not the thumb) centers the thumb there.
+    fn jump_to(&mut self, axis: Axis, along_track: f32, cx: &mut Context<Self>) {
+        if let Some(thumb) = self.thumb(axis) {
+            self.scroll_to(axis, (along_track - thumb.len / 2.) * thumb.scale);
+            cx.notify();
+        }
+    }
+
+    fn on_drag_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(drag) = &self.drag else {
+            return;
+        };
+        let pointer = match drag.axis {
+            Axis::Horizontal => f32::from(event.position.x),
+            Axis::Vertical => f32::from(event.position.y),
+        };
+        let scrolled = drag.scrolled_start + (pointer - drag.pointer_start) * drag.scale;
+        self.scroll_to(drag.axis, scrolled);
+        cx.notify();
+    }
+
+    fn end_drag(&mut self, cx: &mut Context<Self>) {
+        if self.drag.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn render_scrollbar(
+        &self,
+        axis: Axis,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let horizontal = axis == Axis::Horizontal;
+        let track = div()
+            .id(if horizontal {
+                "h-scrollbar"
+            } else {
+                "v-scrollbar"
+            })
+            .relative()
+            .flex_none()
+            .bg(theme.table_header)
+            .map(|this| {
+                if horizontal {
+                    this.h(px(SCROLLBAR)).flex_1().border_t_1()
+                } else {
+                    this.w(px(SCROLLBAR)).h_full().border_l_1()
+                }
+            })
+            .border_color(theme.grid_line);
+        let Some(thumb) = self.thumb(axis) else {
+            return track;
+        };
+        let dragging = self.drag.as_ref().is_some_and(|d| d.axis == axis);
+        let thumb_el = div()
+            .id(if horizontal { "h-thumb" } else { "v-thumb" })
+            .absolute()
+            .rounded_full()
+            .bg(if dragging {
+                theme.muted_foreground
+            } else {
+                theme.border
+            })
+            .hover(|this| this.bg(theme.muted_foreground))
+            .map(|this| {
+                let thickness = px(SCROLLBAR - 2. * THUMB_INSET - 1.);
+                if horizontal {
+                    this.left(px(thumb.start))
+                        .w(px(thumb.len))
+                        .top(px(THUMB_INSET))
+                        .h(thickness)
+                } else {
+                    this.top(px(thumb.start))
+                        .h(px(thumb.len))
+                        .left(px(THUMB_INSET))
+                        .w(thickness)
+                }
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    let pointer = if horizontal {
+                        event.position.x
+                    } else {
+                        event.position.y
+                    };
+                    this.start_drag(axis, f32::from(pointer), cx);
+                }),
+            );
+        track
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    let origin = this.track_origin(axis);
+                    let pointer = if horizontal {
+                        event.position.x
+                    } else {
+                        event.position.y
+                    };
+                    this.jump_to(axis, f32::from(pointer - origin), cx);
+                }),
+            )
+            .child(thumb_el)
+    }
+
+    /// Where a track starts in window coordinates: tracks span exactly the
+    /// viewport of the region they scroll.
+    fn track_origin(&self, axis: Axis) -> Pixels {
+        match axis {
+            Axis::Horizontal => self.columns_scroll.bounds().origin.x,
+            Axis::Vertical => self.rows_handle().bounds().origin.y,
+        }
+    }
+
+    // ---- rendering ---------------------------------------------------------
 
     fn render_bar(&self, i18n: &I18n, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
         let count = self.result.rows.len();
@@ -276,6 +506,7 @@ impl ResultList {
             .flex()
             .flex_none()
             .w_full()
+            .h(px(HEADER_HEIGHT))
             .bg(theme.table_header)
             .border_b_1()
             .border_color(theme.border)
@@ -294,11 +525,13 @@ impl ResultList {
                     .map(|(col, (name, column))| {
                         let type_name = self.result.column_types.get(col).cloned();
                         lane(column.width, column.numeric)
-                            .py_1()
                             .flex()
                             .flex_col()
+                            .justify_center()
                             // Headings sit over their values: numbers right, text left.
                             .when(column.numeric, |this| this.items_end())
+                            .border_r_1()
+                            .border_color(theme.grid_line)
                             .child(
                                 div()
                                     .truncate()
@@ -359,16 +592,25 @@ impl ResultList {
                                     let cell_selected = selected == Some((row, col));
                                     lane(column.width, column.numeric)
                                         .id(("cell", row * layout.columns.len() + col))
+                                        .relative()
                                         .flex()
                                         .items_center()
                                         .when(column.numeric, |this| this.justify_end())
-                                        .border_1()
-                                        .border_color(if cell_selected {
-                                            theme.accent.into()
-                                        } else {
-                                            transparent_black()
-                                        })
+                                        .border_r_1()
+                                        .border_color(theme.grid_line)
                                         .child(cell_content(value.as_deref(), column, &theme))
+                                        // An overlay, so selecting never shifts text.
+                                        .when(cell_selected, |this| {
+                                            this.child(
+                                                div()
+                                                    .absolute()
+                                                    .top_0()
+                                                    .left_0()
+                                                    .size_full()
+                                                    .border_1()
+                                                    .border_color(theme.accent),
+                                            )
+                                        })
                                         .on_click(move |_, window, cx| {
                                             window.focus(&focus);
                                             list.update(cx, |list, cx| list.select(row, col, cx))
@@ -379,7 +621,7 @@ impl ResultList {
                 })
                 .collect()
         })
-        .track_scroll(self.scroll.clone())
+        .track_scroll(self.rows_scroll.clone())
         .flex_1()
     }
 }
@@ -430,6 +672,22 @@ impl Render for ResultList {
         let theme = Theme::from_appearance(window.appearance());
         let i18n = cx.global::<I18n>().clone();
         let total = self.layout.total;
+
+        // Scrollbars read the last layout; the first frame has none yet.
+        if self.columns_scroll.bounds().size.width <= px(0.) {
+            cx.on_next_frame(window, |_, _, cx| cx.notify());
+        }
+
+        let mut columns = div()
+            .id("result-columns")
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .overflow_x_scroll()
+            .track_scroll(&self.columns_scroll);
+        // Vertical wheel scrolls rows only; Shift+wheel scrolls columns.
+        columns.style().restrict_scroll_to_axis = Some(true);
+
         div()
             .key_context(CONTEXT)
             .track_focus(&self.focus_handle)
@@ -438,6 +696,17 @@ impl Render for ResultList {
             .on_action(cx.listener(Self::select_left))
             .on_action(cx.listener(Self::select_right))
             .on_action(cx.listener(Self::copy_cell))
+            // Keep the scrollbars in step with wheel scrolling and drags.
+            .on_scroll_wheel(cx.listener(|_, _, _, cx| cx.notify()))
+            .on_mouse_move(cx.listener(Self::on_drag_move))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.end_drag(cx)),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.end_drag(cx)),
+            )
             .flex()
             .flex_col()
             .size_full()
@@ -450,23 +719,59 @@ impl Render for ResultList {
             .bg(theme.background)
             .child(self.render_bar(&i18n, &theme, cx))
             .child(
-                // Wide results scroll sideways; header and rows share one width.
                 div()
-                    .id("result-table")
+                    .flex()
                     .flex_1()
                     .min_h_0()
-                    .overflow_x_scroll()
                     .text_size(px(TEXT_SIZE))
                     .font_family("Consolas")
+                    .child(
+                        columns.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .h_full()
+                                .min_w_full()
+                                .w(px(total))
+                                .child(self.render_header(&theme))
+                                .child(self.render_rows(theme, cx)),
+                        ),
+                    )
+                    // The vertical bar runs beside the rows, below the header.
                     .child(
                         div()
                             .flex()
                             .flex_col()
-                            .h_full()
-                            .min_w_full()
-                            .w(px(total))
-                            .child(self.render_header(&theme))
-                            .child(self.render_rows(theme, cx)),
+                            .flex_none()
+                            .child(
+                                div()
+                                    .h(px(HEADER_HEIGHT))
+                                    .w(px(SCROLLBAR))
+                                    .bg(theme.table_header)
+                                    .border_b_1()
+                                    .border_l_1()
+                                    .border_color(theme.border),
+                            )
+                            .child(div().flex_1().child(self.render_scrollbar(
+                                Axis::Vertical,
+                                &theme,
+                                cx,
+                            ))),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .child(self.render_scrollbar(Axis::Horizontal, &theme, cx))
+                    // The corner where the two bars meet.
+                    .child(
+                        div()
+                            .size(px(SCROLLBAR))
+                            .bg(theme.table_header)
+                            .border_t_1()
+                            .border_l_1()
+                            .border_color(theme.grid_line),
                     ),
             )
     }
