@@ -4,7 +4,7 @@
 //! appearance, and an unknown appearance resolves to dark.
 
 use gpui::WindowAppearance;
-use gpui::{rgb, Rgba};
+use gpui::{rgb, rgba, Rgba};
 
 /// The palette for one appearance.
 #[derive(Debug, Clone, Copy)]
@@ -15,6 +15,13 @@ pub struct Theme {
     pub muted_foreground: Rgba,
     pub accent: Rgba,
     pub accent_foreground: Rgba,
+    pub border: Rgba,
+    pub input: Rgba,
+    pub selection: Rgba,
+    pub row_hover: Rgba,
+    pub danger: Rgba,
+    pub success: Rgba,
+    pub warning: Rgba,
 }
 
 impl Theme {
@@ -26,6 +33,13 @@ impl Theme {
             muted_foreground: rgb(0xa1a1aa),
             accent: rgb(0x2f81f7),
             accent_foreground: rgb(0xffffff),
+            border: rgb(0x3f3f46),
+            input: rgb(0x1f1f23),
+            selection: rgba(0x2f81f755),
+            row_hover: rgb(0x232327),
+            danger: rgb(0xf87171),
+            success: rgb(0x4ade80),
+            warning: rgb(0xfbbf24),
         }
     }
 
@@ -37,6 +51,13 @@ impl Theme {
             muted_foreground: rgb(0x52525b),
             accent: rgb(0x2f81f7),
             accent_foreground: rgb(0xffffff),
+            border: rgb(0xd4d4d8),
+            input: rgb(0xffffff),
+            selection: rgba(0x2f81f740),
+            row_hover: rgb(0xf4f4f5),
+            danger: rgb(0xb91c1c),
+            success: rgb(0x15803d),
+            warning: rgb(0xb45309),
         }
     }
 

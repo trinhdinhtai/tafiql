@@ -1,22 +1,34 @@
 //! tafiql's GPUI shell: a localized window whose theme follows the system
-//! appearance (dark default). The Result Grid and everything data-related
-//! land here in later tickets; this window only renders strings from the
-//! fluent i18n layer.
+//! appearance (dark default). The left panel holds Connection Profiles and
+//! the live connection; database work runs on a background tokio runtime
+//! bridged into gpui (ADR 0002).
 
 mod i18n;
+mod message;
+mod profile_panel;
+mod text_input;
 mod theme;
 
 use gpui::{
-    div, prelude::*, px, size, App, Application, Bounds, Context, FontWeight, TitlebarOptions,
-    Window, WindowBounds, WindowOptions,
+    actions, div, prelude::*, px, size, App, Application, Bounds, Context, Entity, FontWeight,
+    KeyBinding, TitlebarOptions, Window, WindowBounds, WindowOptions,
 };
 
 use i18n::{I18n, UiLanguage};
+use profile_panel::ProfilePanel;
 use theme::Theme;
+
+actions!(workspace, [FocusNext, FocusPrevious]);
 
 fn main() {
     Application::new().run(|cx: &mut App| {
         cx.set_global(I18n::new(UiLanguage::English));
+        gpui_tokio_bridge::init(cx);
+        text_input::bind_keys(cx);
+        cx.bind_keys([
+            KeyBinding::new("tab", FocusNext, None),
+            KeyBinding::new("shift-tab", FocusPrevious, None),
+        ]);
 
         let options = WindowOptions {
             titlebar: Some(TitlebarOptions {
@@ -26,25 +38,27 @@ fn main() {
             }),
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                 None,
-                size(px(1024.), px(640.)),
+                size(px(1200.), px(760.)),
                 cx,
             ))),
             ..Default::default()
         };
 
         cx.open_window(options, |window, cx| {
-            let shell = cx.new(|_| ShellView);
+            let workspace = cx.new(Workspace::new);
             window
                 .observe_window_appearance({
-                    let shell = shell.downgrade();
+                    let workspace = workspace.downgrade();
                     move |_, cx| {
                         // The theme is derived from window.appearance() on
                         // every render; this only triggers the redraw.
-                        shell.update(cx, |_, cx| cx.notify()).ok();
+                        workspace.update(cx, |_, cx| cx.notify()).ok();
                     }
                 })
                 .detach();
-            shell
+            let focus = workspace.read(cx).profiles.read(cx).initial_focus(cx);
+            window.focus(&focus);
+            workspace
         })
         .unwrap();
 
@@ -52,44 +66,61 @@ fn main() {
     });
 }
 
-/// The root view of the scaffold window.
-struct ShellView;
+/// The root view: header on top, Connection Profiles on the left.
+struct Workspace {
+    profiles: Entity<ProfilePanel>,
+}
 
-impl ShellView {
+impl Workspace {
+    fn new(cx: &mut Context<Self>) -> Self {
+        Self {
+            profiles: cx.new(ProfilePanel::new),
+        }
+    }
+
+    fn focus_next(&mut self, _: &FocusNext, window: &mut Window, _: &mut Context<Self>) {
+        window.focus_next();
+    }
+
+    fn focus_previous(&mut self, _: &FocusPrevious, window: &mut Window, _: &mut Context<Self>) {
+        window.focus_prev();
+    }
+
     /// The header: title + subtitle on the left, language toggle on the right.
     fn render_header(&self, i18n: &I18n, theme: &Theme) -> impl IntoElement {
-        let title = i18n.tr("app-title");
-        let subtitle = i18n.tr("shell-subtitle");
-        let toggle = i18n.tr("language-toggle");
         div()
             .flex()
+            .flex_none()
             .items_center()
             .justify_between()
             .bg(theme.panel)
-            .p_4()
+            .border_b_1()
+            .border_color(theme.border)
+            .px_4()
+            .py_2()
             .child(
                 div()
                     .flex()
-                    .flex_col()
-                    .gap_1()
+                    .items_baseline()
+                    .gap_3()
                     .child(
                         div()
-                            .text_size(px(18.))
+                            .text_size(px(16.))
                             .font_weight(FontWeight::MEDIUM)
-                            .child(title),
+                            .child(i18n.tr("app-title")),
                     )
                     .child(
                         div()
                             .text_size(px(12.))
                             .text_color(theme.muted_foreground)
-                            .child(subtitle),
+                            .child(i18n.tr("shell-subtitle")),
                     ),
             )
             .child(
                 div()
                     .id("language-toggle")
                     .px_3()
-                    .py_2()
+                    .py_1()
                     .rounded_md()
                     .bg(theme.accent)
                     .text_color(theme.accent_foreground)
@@ -100,17 +131,17 @@ impl ShellView {
                         cx.global_mut::<I18n>().toggle_language();
                         cx.refresh_windows();
                     })
-                    .child(toggle),
+                    .child(i18n.tr("language-toggle")),
             )
     }
 }
 
-impl Render for ShellView {
+impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // The palette follows the system appearance; dark is the default
         // (user story 34).
         let theme = Theme::from_appearance(window.appearance());
-        let welcome = cx.global::<I18n>().tr("shell-welcome");
+        let i18n = cx.global::<I18n>().clone();
 
         div()
             .flex()
@@ -118,15 +149,31 @@ impl Render for ShellView {
             .size_full()
             .bg(theme.background)
             .text_color(theme.foreground)
-            .child(self.render_header(cx.global::<I18n>(), &theme))
+            .on_action(cx.listener(Self::focus_next))
+            .on_action(cx.listener(Self::focus_previous))
+            .child(self.render_header(&i18n, &theme))
             .child(
                 div()
-                    .flex_1()
                     .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_color(theme.muted_foreground)
-                    .child(welcome),
+                    .flex_1()
+                    .min_h_0()
+                    .child(
+                        div()
+                            .w(px(320.))
+                            .flex_none()
+                            .border_r_1()
+                            .border_color(theme.border)
+                            .child(self.profiles.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_color(theme.muted_foreground)
+                            .child(i18n.tr("shell-welcome")),
+                    ),
             )
     }
 }
