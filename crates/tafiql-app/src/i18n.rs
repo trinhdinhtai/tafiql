@@ -7,6 +7,7 @@
 
 use std::cell::OnceCell;
 use std::rc::Rc;
+use std::time::Duration;
 
 use fluent::{FluentArgs, FluentBundle, FluentResource, FluentValue};
 use gpui::Global;
@@ -92,6 +93,16 @@ impl I18n {
 
     pub fn set_language(&mut self, language: UiLanguage) {
         self.language = language;
+    }
+
+    /// A duration in milliseconds with two decimals, written the way the
+    /// UI language writes decimals: `3.31` in English, `3,31` in Vietnamese.
+    pub fn milliseconds(&self, duration: Duration) -> String {
+        let text = format!("{:.2}", duration.as_secs_f64() * 1000.0);
+        match self.language {
+            UiLanguage::English => text,
+            UiLanguage::Vietnamese => text.replace('.', ","),
+        }
     }
 
     /// Switch between English and Vietnamese.

@@ -5,7 +5,7 @@
 //! list (the real Result Grid is T5). Errors show inline under the editor.
 
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gpui::{actions, div, prelude::*, px, App, Context, Entity, KeyBinding, Task, Window};
 use gpui_tokio_bridge::Tokio;
@@ -33,7 +33,7 @@ enum RunState {
     Running,
     Done {
         result: Arc<QueryResult>,
-        elapsed_ms: u128,
+        elapsed: Duration,
         /// The rows, for statements that return columns.
         list: Option<Entity<ResultList>>,
     },
@@ -78,22 +78,22 @@ impl QueryPanel {
             async move {
                 let started = Instant::now();
                 let result = connection.run(&sql, DEFAULT_ROW_CAP).await;
-                (result, started.elapsed().as_millis())
+                (result, started.elapsed())
             }
         });
         self._run_task = Some(cx.spawn(async move |this, cx| {
             let outcome = running.await;
             this.update(cx, |this, cx| {
                 this.state = match outcome {
-                    Ok((Ok(result), elapsed_ms)) => {
+                    Ok((Ok(result), elapsed)) => {
                         let result = Arc::new(result);
                         let list = (!result.columns.is_empty()).then(|| {
                             let result = result.clone();
-                            cx.new(|cx| ResultList::new(result, elapsed_ms, cx))
+                            cx.new(|cx| ResultList::new(result, elapsed, cx))
                         });
                         RunState::Done {
                             result,
-                            elapsed_ms,
+                            elapsed,
                             list,
                         }
                     }
@@ -134,14 +134,14 @@ impl QueryPanel {
             RunState::Done { list: Some(_), .. } => {}
             RunState::Done {
                 result,
-                elapsed_ms,
+                elapsed,
                 list: None,
             } => {
                 let text = match result.rows_affected {
                     Some(count) => Message::new("result-affected").arg("count", count),
                     None => Message::new("result-done"),
                 }
-                .arg("ms", elapsed_ms)
+                .arg("ms", i18n.milliseconds(*elapsed))
                 .render(i18n);
                 summary = summary.child(line(text, theme.muted_foreground));
             }

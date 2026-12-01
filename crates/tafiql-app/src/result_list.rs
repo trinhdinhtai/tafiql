@@ -9,6 +9,7 @@
 //! can be selected with the mouse or the arrow keys and copied with Ctrl+C.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use gpui::{
     actions, div, point, prelude::*, px, uniform_list, App, ClipboardItem, Context, FocusHandle,
@@ -167,7 +168,7 @@ struct Drag {
 pub struct ResultList {
     result: Arc<QueryResult>,
     layout: Arc<ResultLayout>,
-    elapsed_ms: u128,
+    elapsed: Duration,
     /// The selected cell as (row, column).
     selected: Option<(usize, usize)>,
     /// The last copy succeeded and nothing changed since: the copy button
@@ -180,11 +181,11 @@ pub struct ResultList {
 }
 
 impl ResultList {
-    pub fn new(result: Arc<QueryResult>, elapsed_ms: u128, cx: &mut Context<Self>) -> Self {
+    pub fn new(result: Arc<QueryResult>, elapsed: Duration, cx: &mut Context<Self>) -> Self {
         Self {
             layout: Arc::new(ResultLayout::measure(&result)),
             result,
-            elapsed_ms,
+            elapsed,
             selected: None,
             copied: false,
             rows_scroll: UniformListScrollHandle::new(),
@@ -462,7 +463,7 @@ impl ResultList {
             )
             .child(
                 Message::new("result-elapsed")
-                    .arg("ms", self.elapsed_ms)
+                    .arg("ms", i18n.milliseconds(self.elapsed))
                     .render(i18n),
             )
             .when(self.result.truncated, |this| {
