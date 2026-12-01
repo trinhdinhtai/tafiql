@@ -29,6 +29,7 @@ fn main() {
         gpui_tokio_bridge::init(cx);
         text_input::bind_keys(cx);
         query_panel::bind_keys(cx);
+        result_list::bind_keys(cx);
         cx.bind_keys([
             KeyBinding::new("tab", FocusNext, None),
             KeyBinding::new("shift-tab", FocusPrevious, None),

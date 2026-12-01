@@ -26,6 +26,8 @@ pub struct Theme {
     pub danger: Rgba,
     pub success: Rgba,
     pub warning: Rgba,
+    /// Tint behind short warning labels; text on it uses `warning`.
+    pub warning_background: Rgba,
 }
 
 impl Theme {
@@ -46,6 +48,7 @@ impl Theme {
             danger: rgb(0xf87171),
             success: rgb(0x4ade80),
             warning: rgb(0xfbbf24),
+            warning_background: rgba(0xfbbf2426),
         }
     }
 
@@ -66,6 +69,7 @@ impl Theme {
             danger: rgb(0xb91c1c),
             success: rgb(0x15803d),
             warning: rgb(0xb45309),
+            warning_background: rgb(0xfef3c7),
         }
     }
 

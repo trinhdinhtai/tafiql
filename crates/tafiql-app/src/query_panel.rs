@@ -7,17 +7,14 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use gpui::{
-    actions, div, prelude::*, px, App, Context, Entity, KeyBinding, Task, UniformListScrollHandle,
-    Window,
-};
+use gpui::{actions, div, prelude::*, px, App, Context, Entity, KeyBinding, Task, Window};
 use gpui_tokio_bridge::Tokio;
 use tafiql_core::{line_and_column, QueryError, QueryResult, StatementKind, DEFAULT_ROW_CAP};
 
 use crate::i18n::I18n;
 use crate::message::Message;
 use crate::profile_panel::{button, ProfilePanel};
-use crate::result_list::{self, ResultLayout};
+use crate::result_list::ResultList;
 use crate::text_input::TextInput;
 use crate::theme::Theme;
 
@@ -36,9 +33,9 @@ enum RunState {
     Running,
     Done {
         result: Arc<QueryResult>,
-        /// Computed once per result, not per frame.
-        layout: Arc<ResultLayout>,
         elapsed_ms: u128,
+        /// The rows, for statements that return columns.
+        list: Option<Entity<ResultList>>,
     },
     /// One message per line: the error, then where, then any hint.
     Failed(Vec<Message>),
@@ -48,7 +45,6 @@ pub struct QueryPanel {
     profiles: Entity<ProfilePanel>,
     editor: Entity<TextInput>,
     state: RunState,
-    scroll: UniformListScrollHandle,
     _run_task: Option<Task<()>>,
 }
 
@@ -58,7 +54,6 @@ impl QueryPanel {
             profiles,
             editor: cx.new(|cx| TextInput::new("editor-placeholder", cx).multiline()),
             state: RunState::Idle,
-            scroll: UniformListScrollHandle::new(),
             _run_task: None,
         }
     }
@@ -90,17 +85,23 @@ impl QueryPanel {
             let outcome = running.await;
             this.update(cx, |this, cx| {
                 this.state = match outcome {
-                    Ok((Ok(result), elapsed_ms)) => RunState::Done {
-                        layout: Arc::new(ResultLayout::measure(&result)),
-                        result: Arc::new(result),
-                        elapsed_ms,
-                    },
+                    Ok((Ok(result), elapsed_ms)) => {
+                        let result = Arc::new(result);
+                        let list = (!result.columns.is_empty()).then(|| {
+                            let result = result.clone();
+                            cx.new(|cx| ResultList::new(result, elapsed_ms, cx))
+                        });
+                        RunState::Done {
+                            result,
+                            elapsed_ms,
+                            list,
+                        }
+                    }
                     Ok((Err(e), _)) => RunState::Failed(query_error(&e, &sql)),
                     Err(e) => RunState::Failed(vec![
                         Message::new("error-connection-lost").arg("detail", e)
                     ]),
                 };
-                this.scroll = UniformListScrollHandle::new();
                 cx.notify();
             })
             .ok();
@@ -129,39 +130,30 @@ impl QueryPanel {
                     summary = summary.child(line(message.render(i18n), theme.danger));
                 }
             }
+            // Rows carry their own summary bar.
+            RunState::Done { list: Some(_), .. } => {}
             RunState::Done {
-                result, elapsed_ms, ..
+                result,
+                elapsed_ms,
+                list: None,
             } => {
                 let text = match result.rows_affected {
                     Some(count) => Message::new("result-affected").arg("count", count),
-                    None if result.columns.is_empty() => Message::new("result-done"),
-                    None => Message::new("result-rows").arg("count", result.rows.len()),
+                    None => Message::new("result-done"),
                 }
                 .arg("ms", elapsed_ms)
                 .render(i18n);
                 summary = summary.child(line(text, theme.muted_foreground));
-                if result.truncated {
-                    summary = summary.child(line(
-                        Message::new("result-truncated")
-                            .arg("count", result.rows.len())
-                            .render(i18n),
-                        theme.warning,
-                    ));
-                }
             }
         }
         summary
     }
 
-    /// The rows of a finished query; statements without columns show only
-    /// the summary.
-    fn render_results(&self, theme: Theme) -> Option<impl IntoElement> {
-        let RunState::Done { result, layout, .. } = &self.state else {
-            return None;
-        };
-        (!result.columns.is_empty()).then(|| {
-            result_list::render(result.clone(), layout.clone(), self.scroll.clone(), theme)
-        })
+    fn result_list(&self) -> Option<Entity<ResultList>> {
+        match &self.state {
+            RunState::Done { list, .. } => list.clone(),
+            _ => None,
+        }
     }
 }
 
@@ -205,7 +197,10 @@ impl Render for QueryPanel {
                     ),
             )
             .child(self.render_summary(&i18n, &theme))
-            .children(self.render_results(theme))
+            .children(
+                self.result_list()
+                    .map(|list| div().flex_1().min_h_0().child(list)),
+            )
     }
 }
 
