@@ -31,13 +31,20 @@ pub fn bind_keys(cx: &mut App) {
 }
 
 const ROW_HEIGHT: f32 = 24.;
-const MIN_COLUMN_WIDTH: f32 = 96.;
+const MIN_COLUMN_WIDTH: f32 = 56.;
+const MAX_COLUMN_WIDTH: f32 = 360.;
+/// Advance of one Consolas character at the grid's 12px text size.
+const CHAR_WIDTH: f32 = 6.7;
+/// Horizontal padding plus the right border of a cell.
+const CELL_PADDING: f32 = 17.;
 
 enum RunState {
     Idle,
     Running,
     Done {
         result: Arc<QueryResult>,
+        /// Computed once per result, not per frame.
+        widths: Arc<Vec<f32>>,
         elapsed_ms: u128,
     },
     /// One message per line: the error, then where, then any hint.
@@ -91,6 +98,7 @@ impl QueryPanel {
             this.update(cx, |this, cx| {
                 this.state = match outcome {
                     Ok((Ok(result), elapsed_ms)) => RunState::Done {
+                        widths: Arc::new(column_widths(&result)),
                         result: Arc::new(result),
                         elapsed_ms,
                     },
@@ -128,7 +136,9 @@ impl QueryPanel {
                     summary = summary.child(line(message.render(i18n), theme.danger));
                 }
             }
-            RunState::Done { result, elapsed_ms } => {
+            RunState::Done {
+                result, elapsed_ms, ..
+            } => {
                 let text = match result.rows_affected {
                     Some(count) => Message::new("result-affected").arg("count", count),
                     None if result.columns.is_empty() => Message::new("result-done"),
@@ -151,13 +161,14 @@ impl QueryPanel {
     }
 
     fn render_rows(&self, theme: &Theme) -> Option<impl IntoElement> {
-        let RunState::Done { result, .. } = &self.state else {
+        let RunState::Done { result, widths, .. } = &self.state else {
             return None;
         };
         if result.columns.is_empty() {
             return None;
         }
         let theme = *theme;
+        let total_width: f32 = widths.iter().sum();
         let header = div()
             .flex()
             .flex_none()
@@ -171,49 +182,62 @@ impl QueryPanel {
                 result
                     .columns
                     .iter()
-                    .map(|name| cell(SharedString::from(name.clone()), &theme)),
+                    .zip(widths.iter())
+                    .map(|(name, width)| cell(SharedString::from(name.clone()), *width, &theme)),
             );
 
-        let rows = result.clone();
+        let (rows, row_widths) = (result.clone(), widths.clone());
         let list = uniform_list("result-rows", result.rows.len(), move |range, _, _| {
             range
                 .map(|ix| {
                     div()
                         .flex()
+                        .w(px(total_width))
                         .h(px(ROW_HEIGHT))
                         .items_center()
                         .border_b_1()
                         .border_color(theme.border)
                         .hover(|this| this.bg(theme.row_hover))
-                        .children(rows.rows[ix].iter().map(|value| {
-                            match value {
-                                Some(text) => cell(SharedString::from(text.clone()), &theme),
-                                // NULL must never look like an empty string.
-                                None => cell("NULL".into(), &theme)
-                                    .italic()
-                                    .text_color(theme.muted_foreground),
-                            }
-                        }))
+                        .children(rows.rows[ix].iter().zip(row_widths.iter()).map(
+                            |(value, width)| {
+                                match value {
+                                    Some(text) => {
+                                        cell(SharedString::from(text.clone()), *width, &theme)
+                                    }
+                                    // NULL must never look like an empty string.
+                                    None => cell("NULL".into(), *width, &theme)
+                                        .italic()
+                                        .text_color(theme.muted_foreground),
+                                }
+                            },
+                        ))
                 })
                 .collect()
         })
         .track_scroll(self.scroll.clone())
         .flex_1();
 
+        // Wide results scroll sideways; header and rows share one width.
         Some(
             div()
-                .flex()
-                .flex_col()
+                .id("result-table")
                 .flex_1()
                 .min_h_0()
                 .border_1()
                 .border_color(theme.border)
                 .rounded_md()
-                .overflow_hidden()
+                .overflow_x_scroll()
                 .text_size(px(12.))
                 .font_family("Consolas")
-                .child(header)
-                .child(list),
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .h_full()
+                        .w(px(total_width))
+                        .child(header)
+                        .child(list),
+                ),
         )
     }
 }
@@ -262,10 +286,30 @@ impl Render for QueryPanel {
     }
 }
 
-fn cell(text: SharedString, theme: &Theme) -> gpui::Div {
+/// One fixed width per column, shared by the header and every row so the
+/// columns line up. Sized from the header and the first rows: the font is
+/// monospace, so character count is a good enough measure.
+fn column_widths(result: &QueryResult) -> Vec<f32> {
+    const SAMPLE_ROWS: usize = 200;
+    (0..result.columns.len())
+        .map(|col| {
+            let widest = result
+                .rows
+                .iter()
+                .take(SAMPLE_ROWS)
+                .map(|row| row[col].as_deref().map_or(4, |text| text.chars().count()))
+                .chain([result.columns[col].chars().count()])
+                .max()
+                .unwrap_or(0);
+            (widest as f32 * CHAR_WIDTH + CELL_PADDING).clamp(MIN_COLUMN_WIDTH, MAX_COLUMN_WIDTH)
+        })
+        .collect()
+}
+
+fn cell(text: SharedString, width: f32, theme: &Theme) -> gpui::Div {
     div()
-        .flex_1()
-        .min_w(px(MIN_COLUMN_WIDTH))
+        .w(px(width))
+        .flex_none()
         .px_2()
         .border_r_1()
         .border_color(theme.border)
