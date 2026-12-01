@@ -10,8 +10,8 @@ mod simulated_source;
 mod statement;
 
 pub use connection::{
-    connect, ConnectError, Connection, PgConnection, QueryError, QueryResult, RunFuture,
-    DEFAULT_ROW_CAP,
+    connect, line_and_column, ConnectError, Connection, PgConnection, QueryError, QueryResult,
+    RunFuture, DEFAULT_ROW_CAP,
 };
 pub use profile::{
     default_profiles_path, ConnectionProfile, KeyringSecrets, ProfileStore, SecretStore, SslMode,

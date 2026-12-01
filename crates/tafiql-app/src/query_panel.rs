@@ -12,7 +12,7 @@ use gpui::{
     SharedString, Task, UniformListScrollHandle, Window,
 };
 use gpui_tokio_bridge::Tokio;
-use tafiql_core::{QueryError, QueryResult, StatementKind, DEFAULT_ROW_CAP};
+use tafiql_core::{line_and_column, QueryError, QueryResult, StatementKind, DEFAULT_ROW_CAP};
 
 use crate::i18n::I18n;
 use crate::message::Message;
@@ -351,28 +351,5 @@ fn query_error(error: &QueryError, sql: &str) -> Vec<Message> {
             }
             lines
         }
-    }
-}
-
-/// 1-based line and column of the 1-based character `position` in `sql`.
-fn line_and_column(sql: &str, position: u32) -> Option<(usize, usize)> {
-    let before: Vec<char> = sql
-        .chars()
-        .take(position.checked_sub(1)? as usize)
-        .collect();
-    let line = before.iter().filter(|c| **c == '\n').count() + 1;
-    let column = before.iter().rev().take_while(|c| **c != '\n').count() + 1;
-    Some((line, column))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::line_and_column;
-
-    #[test]
-    fn positions_map_to_line_and_column() {
-        assert_eq!(line_and_column("SELECT x", 8), Some((1, 8)));
-        assert_eq!(line_and_column("SELECT\n  *\nFROM nope", 17), Some((3, 6)));
-        assert_eq!(line_and_column("x", 0), None);
     }
 }

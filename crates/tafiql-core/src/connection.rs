@@ -354,3 +354,15 @@ fn error_chain(e: &dyn std::error::Error) -> String {
     }
     text
 }
+
+/// The 1-based line and column of the 1-based character `position` that
+/// Postgres reports in a [`QueryError::Database`], within `sql` as sent.
+pub fn line_and_column(sql: &str, position: u32) -> Option<(usize, usize)> {
+    let before: Vec<char> = sql
+        .chars()
+        .take(position.checked_sub(1)? as usize)
+        .collect();
+    let line = before.iter().filter(|c| **c == '\n').count() + 1;
+    let column = before.iter().rev().take_while(|c| **c != '\n').count() + 1;
+    Some((line, column))
+}
