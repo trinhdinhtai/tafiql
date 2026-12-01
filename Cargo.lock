@@ -2648,6 +2648,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "gpui-tokio-bridge"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "850770747f2903f6c79e039993451eb5f46c235614cb3fea583e1314ff6032b2"
+dependencies = [
+ "gpui",
+ "tokio",
+]
+
+[[package]]
 name = "gpui_collections"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6369,6 +6379,8 @@ version = "0.1.0"
 dependencies = [
  "fluent",
  "gpui",
+ "gpui-tokio-bridge",
+ "tafiql-core",
  "unic-langid",
 ]
 
