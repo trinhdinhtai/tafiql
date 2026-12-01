@@ -4,8 +4,13 @@
 //! `Connection` trait live here so they are testable and benchmarkable
 //! without a window (ADR 0003).
 
+mod profile;
 mod simulated_source;
 mod statement;
 
+pub use profile::{
+    default_profiles_path, ConnectionProfile, KeyringSecrets, ProfileStore, SecretStore, SslMode,
+    StoreError,
+};
 pub use simulated_source::{Row, RowKey, SimulatedSource};
 pub use statement::{classify, StatementKind};
