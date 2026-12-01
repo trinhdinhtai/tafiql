@@ -46,7 +46,7 @@ async fn a_select_returns_column_names_and_rows_as_text_with_nulls_kept_apart() 
 
     assert_eq!(result.columns, ["id", "name", "note", "empty", "price"]);
     assert_eq!(
-        result.rows,
+        result.rows.to_vec(),
         vec![vec![
             Some("1".to_string()),
             Some("Ada".to_string()),
@@ -75,8 +75,8 @@ async fn a_result_over_the_row_cap_returns_the_first_rows_and_says_it_was_trunca
         .unwrap();
 
     assert_eq!(result.rows.len(), 100);
-    assert_eq!(result.rows[0], [Some("1".to_string())]);
-    assert_eq!(result.rows[99], [Some("100".to_string())]);
+    assert_eq!(result.rows.get(0, 0), Some("1"));
+    assert_eq!(result.rows.get(99, 0), Some("100"));
     assert!(result.truncated);
 }
 
@@ -107,7 +107,7 @@ async fn ddl_dml_and_utility_statements_run_and_report_rows_affected() {
     assert_eq!(returned.rows_affected, Some(2));
 
     let shown = conn.run("SHOW server_encoding", 100).await.unwrap();
-    assert_eq!(shown.rows, [[Some("UTF8".to_string())]]);
+    assert_eq!(shown.rows.to_vec(), [[Some("UTF8".to_string())]]);
 }
 
 #[tokio::test]
@@ -140,7 +140,7 @@ async fn query_errors_carry_the_postgres_message_code_and_position() {
 
     // A failed statement leaves the connection usable.
     let after = conn.run("SELECT 'still here'", 100).await.unwrap();
-    assert_eq!(after.rows, [[Some("still here".to_string())]]);
+    assert_eq!(after.rows.to_vec(), [[Some("still here".to_string())]]);
 }
 
 #[tokio::test]
@@ -219,7 +219,7 @@ async fn a_read_only_profile_refuses_dml_and_ddl_and_leaves_the_data_alone() {
     }
 
     let rows = reader.run("SELECT id FROM t", 100).await.unwrap();
-    assert_eq!(rows.rows, [[Some("1".to_string())]]);
+    assert_eq!(rows.rows.to_vec(), [[Some("1".to_string())]]);
 }
 
 #[tokio::test]
@@ -320,7 +320,7 @@ async fn a_read_only_profile_cannot_be_talked_out_of_read_only() {
     );
 
     let rows = reader.run("SELECT id FROM t", 100).await.unwrap();
-    assert_eq!(rows.rows, [[Some("1".to_string())]]);
+    assert_eq!(rows.rows.to_vec(), [[Some("1".to_string())]]);
 }
 
 #[tokio::test]
@@ -350,7 +350,7 @@ async fn connect_hands_back_a_database_agnostic_connection() {
         .await
         .unwrap();
     let result = conn.run("SELECT 42 AS answer", 10).await.unwrap();
-    assert_eq!(result.rows, [[Some("42".to_string())]]);
+    assert_eq!(result.rows.to_vec(), [[Some("42".to_string())]]);
 }
 
 #[tokio::test]
@@ -400,5 +400,5 @@ async fn several_statements_at_once_are_refused_before_any_of_them_runs() {
     assert_eq!(refused, QueryError::MultipleStatements);
 
     let rows = conn.run("SELECT id FROM t", 10).await.unwrap();
-    assert_eq!(rows.rows, [[Some("1".to_string())]]);
+    assert_eq!(rows.rows.to_vec(), [[Some("1".to_string())]]);
 }

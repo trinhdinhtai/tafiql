@@ -76,7 +76,7 @@ struct ResultLayout {
 
 impl ResultLayout {
     fn measure(result: &QueryResult) -> Self {
-        let sample = &result.rows[..result.rows.len().min(SAMPLE_ROWS)];
+        let sample = 0..result.rows.len().min(SAMPLE_ROWS);
         let columns: Vec<ColumnLayout> = result
             .columns
             .iter()
@@ -85,8 +85,8 @@ impl ResultLayout {
                 let type_name = result.column_types.get(col).map_or("", String::as_str);
                 let boolean = type_name == "bool";
                 let widest_value = sample
-                    .iter()
-                    .map(|row| match row[col].as_deref() {
+                    .clone()
+                    .map(|row| match result.rows.get(row, col) {
                         None => NULL_LABEL.len(),
                         Some(_) if boolean => "false".len(),
                         Some(text) => text.chars().count(),
@@ -96,7 +96,7 @@ impl ResultLayout {
                 let widest = widest_value
                     .max(name.chars().count())
                     .max(type_name.chars().count());
-                let mut values = sample.iter().filter_map(|row| row[col].as_deref());
+                let mut values = sample.clone().filter_map(|row| result.rows.get(row, col));
                 let numeric = !boolean
                     && values.clone().next().is_some()
                     && values.all(|value| value.parse::<f64>().is_ok());
@@ -245,7 +245,12 @@ impl ResultList {
     /// Copy the selected cell's value; NULL copies as an empty string.
     fn copy_cell(&mut self, _: &CopyCell, _: &mut Window, cx: &mut Context<Self>) {
         if let Some((row, col)) = self.selected {
-            let value = self.result.rows[row][col].clone().unwrap_or_default();
+            let value = self
+                .result
+                .rows
+                .get(row, col)
+                .unwrap_or_default()
+                .to_string();
             cx.write_to_clipboard(ClipboardItem::new_string(value));
         }
     }
@@ -254,9 +259,9 @@ impl ResultList {
     /// pastes into a spreadsheet.
     fn copy_all(&mut self, cx: &mut Context<Self>) {
         let mut text = self.result.columns.join("\t");
-        for row in &self.result.rows {
+        for row in 0..self.result.rows.len() {
             text.push('\n');
-            let cells: Vec<&str> = row.iter().map(|v| v.as_deref().unwrap_or("")).collect();
+            let cells: Vec<&str> = self.result.rows.row(row).map(|v| v.unwrap_or("")).collect();
             text.push_str(&cells.join("\t"));
         }
         cx.write_to_clipboard(ClipboardItem::new_string(text));
@@ -581,42 +586,37 @@ impl ResultList {
                                 })
                                 .child(SharedString::from((row + 1).to_string())),
                         )
-                        .children(
-                            result.rows[row]
-                                .iter()
-                                .zip(&layout.columns)
-                                .enumerate()
-                                .map(|(col, (value, column))| {
-                                    let (list, focus) = (list.clone(), focus.clone());
-                                    let cell_selected = selected == Some((row, col));
-                                    lane(column.width, column.numeric)
-                                        .id(("cell", row * layout.columns.len() + col))
-                                        .relative()
-                                        .flex()
-                                        .items_center()
-                                        .when(column.numeric, |this| this.justify_end())
-                                        .border_r_1()
-                                        .border_color(theme.grid_line)
-                                        .child(cell_content(value.as_deref(), column, &theme))
-                                        // An overlay, so selecting never shifts text.
-                                        .when(cell_selected, |this| {
-                                            this.child(
-                                                div()
-                                                    .absolute()
-                                                    .top_0()
-                                                    .left_0()
-                                                    .size_full()
-                                                    .border_1()
-                                                    .border_color(theme.accent),
-                                            )
-                                        })
-                                        .on_click(move |_, window, cx| {
-                                            window.focus(&focus);
-                                            list.update(cx, |list, cx| list.select(row, col, cx))
-                                                .ok();
-                                        })
-                                }),
-                        )
+                        .children(result.rows.row(row).zip(&layout.columns).enumerate().map(
+                            |(col, (value, column))| {
+                                let (list, focus) = (list.clone(), focus.clone());
+                                let cell_selected = selected == Some((row, col));
+                                lane(column.width, column.numeric)
+                                    .id(("cell", row * layout.columns.len() + col))
+                                    .relative()
+                                    .flex()
+                                    .items_center()
+                                    .when(column.numeric, |this| this.justify_end())
+                                    .border_r_1()
+                                    .border_color(theme.grid_line)
+                                    .child(cell_content(value, column, &theme))
+                                    // An overlay, so selecting never shifts text.
+                                    .when(cell_selected, |this| {
+                                        this.child(
+                                            div()
+                                                .absolute()
+                                                .top_0()
+                                                .left_0()
+                                                .size_full()
+                                                .border_1()
+                                                .border_color(theme.accent),
+                                        )
+                                    })
+                                    .on_click(move |_, window, cx| {
+                                        window.focus(&focus);
+                                        list.update(cx, |list, cx| list.select(row, col, cx)).ok();
+                                    })
+                            },
+                        ))
                 })
                 .collect()
         })

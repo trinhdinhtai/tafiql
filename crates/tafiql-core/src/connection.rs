@@ -14,6 +14,7 @@ use tokio_postgres::error::{ErrorPosition, SqlState};
 use tokio_postgres::{Client, SimpleQueryMessage};
 
 use crate::profile::{ConnectionProfile, SslMode};
+use crate::rows::Rows;
 use crate::statement::{classify, is_cursor_query, statement_count, StatementKind};
 
 /// How many rows a result shows before it is cut off as truncated.
@@ -26,7 +27,7 @@ pub struct QueryResult {
     /// The PostgreSQL type name of each column (`int4`, `text`, ...), in
     /// the same order as `columns`.
     pub column_types: Vec<String>,
-    pub rows: Vec<Vec<Option<String>>>,
+    pub rows: Rows,
     /// More rows existed beyond the row cap; only the first ones are here.
     pub truncated: bool,
     /// For DML: how many rows the statement inserted, updated or deleted.
@@ -221,9 +222,10 @@ impl PgConnection {
             }
         };
         // Describing the statement only supplies column names and types, so
-        // it goes out alongside the batch: one round trip for both. The
-        // batch's outcome is the truth.
-        let (described, executed) = tokio::join!(client.prepare(sql), execute);
+        // it goes out right behind the batch: one round trip for both, with
+        // the rows never queued behind the description. The batch's outcome
+        // is the truth.
+        let (executed, described) = tokio::join!(execute, client.prepare(sql));
         let messages = executed?;
 
         let (columns, column_types) = match described {
@@ -308,21 +310,17 @@ fn row_description(messages: &[SimpleQueryMessage]) -> Vec<String> {
 }
 
 /// The first `row_cap` rows as text, and whether more were returned.
-fn capped_rows(
-    messages: &[SimpleQueryMessage],
-    row_cap: usize,
-) -> (Vec<Vec<Option<String>>>, bool) {
-    let mut rows = messages.iter().filter_map(|message| match message {
-        SimpleQueryMessage::Row(row) => Some(
-            (0..row.len())
-                .map(|i| row.get(i).map(str::to_string))
-                .collect::<Vec<_>>(),
-        ),
+fn capped_rows(messages: &[SimpleQueryMessage], row_cap: usize) -> (Rows, bool) {
+    let mut source = messages.iter().filter_map(|message| match message {
+        SimpleQueryMessage::Row(row) => Some(row),
         _ => None,
     });
-    let capped: Vec<_> = rows.by_ref().take(row_cap).collect();
-    let truncated = rows.next().is_some();
-    (capped, truncated)
+    let mut rows = Rows::with_width(source.clone().next().map_or(0, |row| row.len()));
+    for row in source.by_ref().take(row_cap) {
+        rows.push_row((0..row.len()).map(|i| row.get(i)));
+    }
+    let truncated = source.next().is_some();
+    (rows, truncated)
 }
 
 /// Map a server or transport error; `offset` is how many characters of
