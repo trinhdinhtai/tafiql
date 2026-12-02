@@ -147,3 +147,31 @@ async fn sorting_by_a_column_with_duplicates_and_nulls_misses_and_repeats_no_row
         assert_eq!(rows, expected, "sorted by {order_by}");
     }
 }
+
+#[tokio::test]
+#[ignore = "needs Docker (testcontainers)"]
+async fn a_table_or_view_without_a_primary_key_falls_back_to_offset_windows_and_is_flagged() {
+    let (_pg, conn) = postgres_with(
+        "CREATE TABLE events (kind text, at int);
+         INSERT INTO events SELECT 'k' || (n % 3), n FROM generate_series(1, 300) AS n;
+         CREATE VIEW recent AS SELECT * FROM events WHERE at > 100",
+    )
+    .await;
+
+    for (name, expected) in [("events", 300), ("recent", 200)] {
+        let mut table = WindowedTable::open(conn.clone(), &TableRef::new("public", name))
+            .await
+            .unwrap()
+            .with_windows(16, 2);
+        assert_eq!(table.browse_mode(), BrowseMode::Offset, "{name}");
+
+        let mut ats: Vec<i32> = scroll_all(&mut table, 9)
+            .await
+            .iter()
+            .map(|row| row[1].as_deref().unwrap().parse().unwrap())
+            .collect();
+        ats.sort_unstable();
+        let all: Vec<i32> = (301 - expected..=300).collect();
+        assert_eq!(ats, all, "{name}: every row exactly once");
+    }
+}
