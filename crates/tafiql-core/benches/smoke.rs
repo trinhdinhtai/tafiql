@@ -2,8 +2,8 @@
 //!
 //! Benchmarks the operation the Windowed Fetch engine will repeat on every
 //! scroll frame: serving a keyset window from the simulated 10M-row source.
-//! This is a smoke test that the harness works end to end; real grid and
-//! fetch benchmarks land with the engine itself.
+//! This is a smoke test that the harness works end to end; the engine's own
+//! benchmarks are in `windowed_fetch.rs`.
 
 use criterion::{criterion_group, criterion_main, Criterion};
 use std::hint::black_box;

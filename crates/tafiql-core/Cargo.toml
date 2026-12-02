@@ -27,3 +27,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 [[bench]]
 name = "smoke"
 harness = false
+
+[[bench]]
+name = "windowed_fetch"
+harness = false

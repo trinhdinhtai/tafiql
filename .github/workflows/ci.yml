@@ -38,6 +38,15 @@ jobs:
       - name: Criterion smoke
         run: cargo bench -p tafiql-core --bench smoke -- --sample-size 10 --warm-up-time 1 --measurement-time 2
 
+      # Windowed Fetch benchmarks, then the gate that fails the build when
+      # one breaks its ceiling in benches/budget.toml (ADR 0004). The memory
+      # gate runs with the tests above.
+      - name: Windowed Fetch benchmarks
+        run: cargo bench -p tafiql-core --bench windowed_fetch -- --sample-size 20 --warm-up-time 1 --measurement-time 3
+
+      - name: Benchmark gate
+        run: cargo run -p tafiql-core --example bench_gate
+
       # Runnable build, published as a downloadable artifact on every run.
       - name: Build release binary
         run: cargo build --release -p tafiql-app
