@@ -13,10 +13,11 @@ use tokio::sync::Mutex;
 use tokio_postgres::error::{ErrorPosition, SqlState};
 use tokio_postgres::{Client, SimpleQueryMessage};
 
+use crate::pg_window::window_sql;
 use crate::profile::{ConnectionProfile, SslMode};
 use crate::rows::Rows;
 use crate::statement::{classify, is_cursor_query, statement_count, StatementKind};
-use crate::table::{TableInfo, TableRef, WindowQuery};
+use crate::table::{ColumnInfo, TableInfo, TableRef, WindowQuery};
 
 /// How many rows a result shows before it is cut off as truncated.
 pub const DEFAULT_ROW_CAP: usize = 1000;
@@ -193,21 +194,89 @@ impl PgConnection {
     }
 }
 
+impl PgConnection {
+    /// Columns, primary key and Row Estimate from the catalogs.
+    async fn describe(&self, table: &TableRef) -> Result<TableInfo, QueryError> {
+        let client = self.client.lock().await;
+        let catalog = |e| query_error(e, 0);
+        let relation = client
+            .query_opt(
+                "SELECT c.oid, c.relkind::text FROM pg_catalog.pg_class c \
+                 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+                 WHERE n.nspname = $1 AND c.relname = $2",
+                &[&table.schema, &table.name],
+            )
+            .await
+            .map_err(catalog)?
+            .ok_or_else(|| undefined_table(table))?;
+        let oid: u32 = relation.get(0);
+        let relkind: String = relation.get(1);
+
+        let columns: Vec<ColumnInfo> = client
+            .query(
+                "SELECT attname::text, format_type(atttypid, atttypmod) \
+                 FROM pg_catalog.pg_attribute \
+                 WHERE attrelid = $1 AND attnum > 0 AND NOT attisdropped ORDER BY attnum",
+                &[&oid],
+            )
+            .await
+            .map_err(catalog)?
+            .iter()
+            .map(|row| ColumnInfo {
+                name: row.get(0),
+                type_name: row.get(1),
+            })
+            .collect();
+        let primary_key = client
+            .query(
+                "SELECT a.attname::text FROM pg_catalog.pg_index i \
+                 CROSS JOIN LATERAL unnest(i.indkey::int2[]) WITH ORDINALITY AS k(attnum, ord) \
+                 JOIN pg_catalog.pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum \
+                 WHERE i.indrelid = $1 AND i.indisprimary ORDER BY k.ord",
+                &[&oid],
+            )
+            .await
+            .map_err(catalog)?
+            .iter()
+            .filter_map(|row| {
+                let name: &str = row.get(0);
+                columns.iter().position(|c| c.name == name)
+            })
+            .collect();
+
+        Ok(TableInfo {
+            table: table.clone(),
+            columns,
+            primary_key,
+            row_estimate: None,
+            // Ordinary tables and materialized views have a ctid.
+            has_physical_order: matches!(relkind.as_str(), "r" | "m"),
+        })
+    }
+}
+
 impl Connection for PgConnection {
     fn run<'a>(&'a self, sql: &'a str, row_cap: usize) -> RunFuture<'a> {
         Box::pin(self.run_statement(sql, row_cap))
     }
 
-    fn describe_table<'a>(&'a self, _table: &'a TableRef) -> DbFuture<'a, TableInfo> {
-        Box::pin(async { Err(unsupported("table browsing")) })
+    fn describe_table<'a>(&'a self, table: &'a TableRef) -> DbFuture<'a, TableInfo> {
+        Box::pin(self.describe(table))
     }
 
     fn fetch_window<'a>(
         &'a self,
-        _table: &'a TableInfo,
-        _query: &'a WindowQuery,
+        table: &'a TableInfo,
+        query: &'a WindowQuery,
     ) -> DbFuture<'a, Rows> {
-        Box::pin(async { Err(unsupported("table browsing")) })
+        Box::pin(async move {
+            let client = self.client.lock().await;
+            let messages = client
+                .simple_query(&window_sql(table, query))
+                .await
+                .map_err(|e| query_error(e, 0))?;
+            Ok(capped_rows(&messages, query.limit).0)
+        })
     }
 
     fn count_rows<'a>(&'a self, _table: &'a TableRef) -> DbFuture<'a, u64> {

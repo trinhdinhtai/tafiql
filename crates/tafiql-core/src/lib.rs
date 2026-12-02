@@ -5,6 +5,7 @@
 //! without a window (ADR 0003).
 
 mod connection;
+mod pg_window;
 mod profile;
 mod rows;
 mod simulated_source;
