@@ -16,6 +16,7 @@ use tokio_postgres::{Client, SimpleQueryMessage};
 use crate::profile::{ConnectionProfile, SslMode};
 use crate::rows::Rows;
 use crate::statement::{classify, is_cursor_query, statement_count, StatementKind};
+use crate::table::{TableInfo, TableRef, WindowQuery};
 
 /// How many rows a result shows before it is cut off as truncated.
 pub const DEFAULT_ROW_CAP: usize = 1000;
@@ -87,14 +88,33 @@ pub enum QueryError {
     ConnectionLost(String),
 }
 
+/// The future every [`Connection`] request returns.
+pub type DbFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, QueryError>> + Send + 'a>>;
+
 /// The future returned by [`Connection::run`].
-pub type RunFuture<'a> = Pin<Box<dyn Future<Output = Result<QueryResult, QueryError>> + Send + 'a>>;
+pub type RunFuture<'a> = DbFuture<'a, QueryResult>;
 
 /// A live, authenticated session to a database. Object-safe, so the UI
 /// holds an `Arc<dyn Connection>` and never names a database (ADR 0003).
 pub trait Connection: Send + Sync {
     /// Run one statement and return at most `row_cap` of its rows.
     fn run<'a>(&'a self, sql: &'a str, row_cap: usize) -> RunFuture<'a>;
+
+    /// Describe `table` for Windowed Fetch: columns, primary key and Row
+    /// Estimate. Never counts rows.
+    fn describe_table<'a>(&'a self, table: &'a TableRef) -> DbFuture<'a, TableInfo>;
+
+    /// Serve one window of `table`, every cell as text, in the order
+    /// `query.sort` (or the primary key) gives.
+    fn fetch_window<'a>(
+        &'a self,
+        table: &'a TableInfo,
+        query: &'a WindowQuery,
+    ) -> DbFuture<'a, Rows>;
+
+    /// Count `table`'s rows exactly. Can be slow on a Large Table: only on
+    /// explicit request.
+    fn count_rows<'a>(&'a self, table: &'a TableRef) -> DbFuture<'a, u64>;
 }
 
 /// Open a [`Connection`] for `profile`: the one place that picks the
@@ -177,6 +197,53 @@ impl Connection for PgConnection {
     fn run<'a>(&'a self, sql: &'a str, row_cap: usize) -> RunFuture<'a> {
         Box::pin(self.run_statement(sql, row_cap))
     }
+
+    fn describe_table<'a>(&'a self, _table: &'a TableRef) -> DbFuture<'a, TableInfo> {
+        Box::pin(async { Err(unsupported("table browsing")) })
+    }
+
+    fn fetch_window<'a>(
+        &'a self,
+        _table: &'a TableInfo,
+        _query: &'a WindowQuery,
+    ) -> DbFuture<'a, Rows> {
+        Box::pin(async { Err(unsupported("table browsing")) })
+    }
+
+    fn count_rows<'a>(&'a self, _table: &'a TableRef) -> DbFuture<'a, u64> {
+        Box::pin(async { Err(unsupported("table browsing")) })
+    }
+}
+
+/// A [`QueryError::Database`] raised on this side of the wire, with the
+/// SQLSTATE PostgreSQL would use for it.
+fn local_error(state: &SqlState, message: String) -> QueryError {
+    QueryError::Database {
+        code: state.code().to_string(),
+        message,
+        detail: None,
+        hint: None,
+        position: None,
+    }
+}
+
+/// A request this connection cannot serve.
+pub(crate) fn unsupported(what: &str) -> QueryError {
+    local_error(
+        &SqlState::FEATURE_NOT_SUPPORTED,
+        format!("{what} is not supported by this connection"),
+    )
+}
+
+/// `table` is not there.
+pub(crate) fn undefined_table(table: &TableRef) -> QueryError {
+    local_error(
+        &SqlState::UNDEFINED_TABLE,
+        format!(
+            "relation \"{}.{}\" does not exist",
+            table.schema, table.name
+        ),
+    )
 }
 
 impl PgConnection {

@@ -9,10 +9,12 @@ mod profile;
 mod rows;
 mod simulated_source;
 mod statement;
+mod table;
+mod windowed;
 
 pub use connection::{
-    connect, line_and_column, ConnectError, Connection, PgConnection, QueryError, QueryResult,
-    RunFuture, DEFAULT_ROW_CAP,
+    connect, line_and_column, ConnectError, Connection, DbFuture, PgConnection, QueryError,
+    QueryResult, RunFuture, DEFAULT_ROW_CAP,
 };
 pub use profile::{
     default_profiles_path, ConnectionProfile, KeyringSecrets, ProfileStore, SecretStore, SslMode,
@@ -21,3 +23,7 @@ pub use profile::{
 pub use rows::Rows;
 pub use simulated_source::{Row, RowKey, SimulatedSource};
 pub use statement::{classify, statement_count, StatementKind};
+pub use table::{
+    BrowseMode, ColumnInfo, Key, Sort, SortDirection, TableInfo, TableRef, WindowQuery,
+};
+pub use windowed::{RowView, WindowedTable, DEFAULT_CACHED_WINDOWS, DEFAULT_WINDOW_ROWS};
