@@ -4,7 +4,10 @@
 
 use std::sync::Arc;
 
-use tafiql_core::{BrowseMode, Connection, ConnectionProfile, SslMode, TableRef, WindowedTable};
+use tafiql_core::{
+    BrowseMode, Connection, ConnectionProfile, Sort, SortDirection, SslMode, TableRef,
+    WindowedTable,
+};
 use testcontainers_modules::postgres::Postgres;
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use testcontainers_modules::testcontainers::ContainerAsync;
@@ -97,4 +100,50 @@ async fn a_table_with_a_primary_key_scrolls_end_to_end_in_key_order_through_keys
     assert_eq!(rows[1233], text(&["1234", "p1234"]));
     assert_eq!(rows[2344], text(&["2345", "p2345"]));
     assert_eq!(table.known_len(), Some(2345));
+}
+
+#[tokio::test]
+#[ignore = "needs Docker (testcontainers)"]
+async fn sorting_by_a_column_with_duplicates_and_nulls_misses_and_repeats_no_row_across_windows() {
+    // Composite primary key; `amount` repeats a handful of values and is
+    // NULL for every fifth row; text keys need quoting and escaping.
+    let (_pg, conn) = postgres_with(
+        "CREATE TABLE orders (region text, n int, amount int, PRIMARY KEY (region, n));
+         INSERT INTO orders
+           SELECT r, n, CASE WHEN n % 5 = 0 THEN NULL ELSE n % 7 END
+           FROM unnest(ARRAY['north', 'o''brien', 'back' || chr(92) || 'slash']) AS r,
+                generate_series(1, 150) AS n",
+    )
+    .await;
+    let mut table = WindowedTable::open(conn.clone(), &TableRef::new("public", "orders"))
+        .await
+        .unwrap()
+        .with_windows(7, 2);
+
+    for (column, direction, order_by) in [
+        (
+            2,
+            SortDirection::Ascending,
+            "amount ASC NULLS LAST, region, n",
+        ),
+        (
+            2,
+            SortDirection::Descending,
+            "amount DESC NULLS LAST, region DESC, n DESC",
+        ),
+        (0, SortDirection::Descending, "region DESC, n DESC"),
+    ] {
+        table.set_sort(Some(Sort { column, direction }));
+        let rows = scroll_all(&mut table, 5).await;
+
+        // PostgreSQL ordering the whole table in one go is the reference.
+        let expected = conn
+            .run(&format!("SELECT * FROM orders ORDER BY {order_by}"), 1_000)
+            .await
+            .unwrap()
+            .rows
+            .to_vec();
+        assert_eq!(expected.len(), 450);
+        assert_eq!(rows, expected, "sorted by {order_by}");
+    }
 }
