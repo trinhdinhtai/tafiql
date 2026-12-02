@@ -67,7 +67,8 @@ impl WindowedTable {
 
     /// Rows held in memory right now.
     pub fn cached_rows(&self) -> usize {
-        self.windows.iter().map(|(_, rows)| rows.len()).sum()
+        let held = |rows: &Rows| rows.len().min(self.window_rows);
+        self.windows.iter().map(|(_, rows)| held(rows)).sum()
     }
 
     pub fn info(&self) -> &TableInfo {
@@ -132,11 +133,16 @@ impl WindowedTable {
             }
             let query = self.query_for(window);
             let fetched = self.conn.fetch_window(&self.info, &query).await?;
-            if fetched.len() < self.window_rows {
+            // The window asked for one row more than it holds: without that
+            // row, the table ends here. An empty window past the top only
+            // says the end is somewhere before it, not where.
+            let ends_here = fetched.len() <= self.window_rows;
+            if ends_here && (!fetched.is_empty() || window == 0) {
                 self.len = Some(window * size + fetched.len() as u64);
             }
-            if self.browse_mode() == BrowseMode::Keyset && !fetched.is_empty() {
-                let last = fetched.len() - 1;
+            let held = fetched.len().min(self.window_rows);
+            if self.browse_mode() == BrowseMode::Keyset && held > 0 {
+                let last = held - 1;
                 let key = self
                     .key_columns
                     .iter()
@@ -168,7 +174,8 @@ impl WindowedTable {
             sort: self.sort,
             after,
             skip,
-            limit: self.window_rows,
+            // One extra row tells whether the table goes on past the window.
+            limit: self.window_rows + 1,
         }
     }
 

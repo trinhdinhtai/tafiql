@@ -113,6 +113,36 @@ async fn sorting_descending_serves_rows_from_the_end_and_keeps_scrolling_in_that
 }
 
 #[tokio::test]
+async fn a_table_that_ends_exactly_on_a_window_edge_reveals_its_length_with_its_last_window() {
+    let mut table = WindowedTable::open(simulated(100), &SimulatedSource::table())
+        .await
+        .unwrap()
+        .with_windows(10, 2);
+
+    table.load(90..100).await.unwrap();
+
+    assert_eq!(table.known_len(), Some(100));
+    assert_eq!(row(&table, 99).unwrap()[0], "100");
+    assert!(table.row(100).is_none());
+}
+
+#[tokio::test]
+async fn a_jump_past_the_end_learns_no_false_length_and_the_rows_before_it_still_load() {
+    let mut table = WindowedTable::open(simulated(1_000), &SimulatedSource::table())
+        .await
+        .unwrap()
+        .with_windows(100, 4);
+
+    table.load(2_500..2_550).await.unwrap();
+    assert!(table.row(2_500).is_none());
+    assert_ne!(table.known_len(), Some(2_500));
+
+    table.load(950..1_050).await.unwrap();
+    assert_eq!(row(&table, 999).unwrap()[0], "1000");
+    assert_eq!(table.known_len(), Some(1_000));
+}
+
+#[tokio::test]
 async fn the_exact_count_runs_only_on_request_and_then_is_the_known_length() {
     let mut table = WindowedTable::open(simulated(1_234), &SimulatedSource::table())
         .await
