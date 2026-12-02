@@ -8,6 +8,7 @@ mod message;
 mod profile_panel;
 mod query_panel;
 mod result_list;
+mod status_bar;
 mod text_input;
 mod theme;
 
@@ -81,10 +82,11 @@ struct Workspace {
 impl Workspace {
     fn new(cx: &mut Context<Self>) -> Self {
         let profiles = cx.new(ProfilePanel::new);
-        Self {
-            query: cx.new(|cx| QueryPanel::new(profiles.clone(), cx)),
-            profiles,
-        }
+        let query = cx.new(|cx| QueryPanel::new(profiles.clone(), cx));
+        // The status bar reflects both panels.
+        cx.observe(&profiles, |_, _, cx| cx.notify()).detach();
+        cx.observe(&query, |_, _, cx| cx.notify()).detach();
+        Self { profiles, query }
     }
 
     fn focus_next(&mut self, _: &FocusNext, window: &mut Window, _: &mut Context<Self>) {
@@ -176,5 +178,11 @@ impl Render for Workspace {
                     )
                     .child(div().flex_1().min_w_0().child(self.query.clone())),
             )
+            .child(status_bar::render(
+                self.profiles.read(cx).status(),
+                self.query.read(cx).status(),
+                &i18n,
+                &theme,
+            ))
     }
 }

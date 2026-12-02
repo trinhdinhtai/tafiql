@@ -14,6 +14,7 @@ use tafiql_core::{
 
 use crate::i18n::I18n;
 use crate::message::{connect_error, Message};
+use crate::status_bar::ConnectionStatus;
 use crate::text_input::TextInput;
 use crate::theme::Theme;
 
@@ -90,6 +91,24 @@ impl ProfilePanel {
             None => panel.clear_form(cx),
         }
         panel
+    }
+
+    /// Where the connection stands, for the status bar.
+    pub fn status(&self) -> ConnectionStatus {
+        match &self.state {
+            ConnectionState::Disconnected => ConnectionStatus::Disconnected,
+            ConnectionState::Connecting { profile } => ConnectionStatus::Connecting {
+                profile: profile.clone(),
+            },
+            ConnectionState::Connected { profile, .. } => ConnectionStatus::Connected {
+                profile: profile.name.clone(),
+                user: profile.user.clone(),
+                host: profile.host.clone(),
+                port: profile.port,
+                read_only: profile.read_only,
+            },
+            ConnectionState::Failed(_) => ConnectionStatus::Failed,
+        }
     }
 
     /// The live connection, if connected.

@@ -50,8 +50,6 @@ editor-placeholder = Gõ câu SELECT rồi nhấn Ctrl+Enter để chạy.
 action-run = Chạy
 run-hint = Ctrl+Enter
 result-idle = Chạy một truy vấn để xem các dòng ở đây.
-result-affected = { $count } dòng bị ảnh hưởng · { $ms } ms
-result-done = Đã thực thi câu lệnh · { $ms } ms
 error-not-connected = Hãy kết nối tới một profile trước khi chạy truy vấn.
 error-read-only-dml = Đây là profile chỉ đọc nên câu lệnh sửa dữ liệu bị từ chối. Tắt “Profile chỉ đọc” để sửa dữ liệu.
 error-read-only-ddl = Đây là profile chỉ đọc nên câu lệnh đổi cấu trúc bị từ chối. Tắt “Profile chỉ đọc” để thay đổi.
@@ -67,3 +65,11 @@ result-truncated-badge = Đã cắt ở { $count } dòng
 action-copy-all = Sao chép tất cả
 result-copied = Đã sao chép
 error-multiple-statements = Editor đang có nhiều câu lệnh. Hãy chạy từng câu một.
+
+## Status bar
+
+status-bar-connected = { $profile } · { $user }@{ $host }:{ $port }
+status-bar-failed = Kết nối thất bại
+status-read-only = chỉ đọc
+status-affected = { $count } dòng bị ảnh hưởng
+status-executed = Đã thực thi câu lệnh

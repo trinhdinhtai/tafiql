@@ -1,16 +1,16 @@
 //! The result list shown under the editor until the virtualized Result
 //! Grid lands (T5).
 //!
-//! An IDE-style list per the design guides for dense data: a summary bar
-//! (row count, time, truncation), a one-line header (name, then its type),
-//! a row-number gutter pinned while columns scroll sideways, a faint full
+//! An IDE-style list per the design guides for dense data (the row count
+//! and timing live in the window's status bar): a one-line header (name,
+//! then its type), a row-number gutter pinned while columns scroll
+//! sideways, a faint full
 //! grid, comparable numbers right-aligned, and one fixed lane per column
 //! shared by the header and every row. Both axes get an always-visible,
 //! draggable scrollbar (gpui draws none). A cell can be selected with the
 //! mouse or the arrow keys and copied with Ctrl+C.
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use gpui::{
     actions, div, point, prelude::*, px, uniform_list, App, ClipboardItem, Context, FocusHandle,
@@ -19,8 +19,6 @@ use gpui::{
 };
 use tafiql_core::QueryResult;
 
-use crate::i18n::I18n;
-use crate::message::Message;
 use crate::theme::Theme;
 
 actions!(
@@ -176,7 +174,6 @@ struct Drag {
 pub struct ResultList {
     result: Arc<QueryResult>,
     layout: Arc<ResultLayout>,
-    elapsed: Duration,
     /// The selected cell as (row, column).
     selected: Option<(usize, usize)>,
     /// The last copy succeeded and nothing changed since: the copy button
@@ -195,11 +192,10 @@ pub struct ResultList {
 }
 
 impl ResultList {
-    pub fn new(result: Arc<QueryResult>, elapsed: Duration, cx: &mut Context<Self>) -> Self {
+    pub fn new(result: Arc<QueryResult>, cx: &mut Context<Self>) -> Self {
         Self {
             layout: Arc::new(ResultLayout::measure(&result)),
             result,
-            elapsed,
             selected: None,
             copied: false,
             rows_scroll: UniformListScrollHandle::new(),
@@ -278,9 +274,14 @@ impl ResultList {
         }
     }
 
+    /// The last "Copy all" succeeded and the selection hasn't moved since.
+    pub fn copied(&self) -> bool {
+        self.copied
+    }
+
     /// Copy every row shown, with headers, as tab-separated text that
     /// pastes into a spreadsheet.
-    fn copy_all(&mut self, cx: &mut Context<Self>) {
+    pub fn copy_all(&mut self, cx: &mut Context<Self>) {
         let mut text = self.result.columns.join("\t");
         for row in 0..self.result.rows.len() {
             text.push('\n');
@@ -490,65 +491,6 @@ impl ResultList {
 
     // ---- rendering ---------------------------------------------------------
 
-    fn render_bar(&self, i18n: &I18n, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
-        let count = self.result.rows.len();
-        div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap_3()
-            .px_3()
-            .h(px(32.))
-            .bg(theme.table_header)
-            .border_b_1()
-            .border_color(theme.border)
-            .text_size(px(12.))
-            .text_color(theme.muted_foreground)
-            .child(
-                div().text_color(theme.foreground).child(
-                    Message::new("result-row-count")
-                        .arg("count", count)
-                        .render(i18n),
-                ),
-            )
-            .child(
-                Message::new("result-elapsed")
-                    .arg("ms", i18n.milliseconds(self.elapsed))
-                    .render(i18n),
-            )
-            .when(self.result.truncated, |this| {
-                this.child(
-                    div()
-                        .px_2()
-                        .rounded_sm()
-                        .bg(theme.warning_background)
-                        .text_color(theme.warning)
-                        .child(
-                            Message::new("result-truncated-badge")
-                                .arg("count", count)
-                                .render(i18n),
-                        ),
-                )
-            })
-            .child(div().flex_1())
-            .child(
-                div()
-                    .id("copy-all")
-                    .px_2()
-                    .py_0p5()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .hover(|this| this.bg(theme.row_hover).text_color(theme.foreground))
-                    .when(self.copied, |this| this.text_color(theme.success))
-                    .child(i18n.tr(if self.copied {
-                        "result-copied"
-                    } else {
-                        "action-copy-all"
-                    }))
-                    .on_click(cx.listener(|this, _, _, cx| this.copy_all(cx))),
-            )
-    }
-
     fn render_header(&self, theme: &Theme) -> impl IntoElement {
         let layout = &self.layout;
         let headings = self
@@ -745,7 +687,6 @@ impl Focusable for ResultList {
 impl Render for ResultList {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::from_appearance(window.appearance());
-        let i18n = cx.global::<I18n>().clone();
 
         // Scrollbars read the last layout; the first frame has none yet.
         if self.rows_handle().bounds().size.width <= px(0.) {
@@ -782,7 +723,6 @@ impl Render for ResultList {
                 theme.border
             })
             .bg(theme.background)
-            .child(self.render_bar(&i18n, &theme, cx))
             .child(
                 div()
                     .flex()

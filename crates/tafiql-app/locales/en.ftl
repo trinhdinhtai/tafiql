@@ -50,8 +50,6 @@ editor-placeholder = Type a SELECT and press Ctrl+Enter to run it.
 action-run = Run
 run-hint = Ctrl+Enter
 result-idle = Run a query to see its rows here.
-result-affected = { $count } rows affected · { $ms } ms
-result-done = Statement executed · { $ms } ms
 error-not-connected = Connect to a profile before running a query.
 error-read-only-dml = This is a read-only profile, so statements that modify rows are refused. Turn off “Read-only profile” to change data.
 error-read-only-ddl = This is a read-only profile, so statements that change the schema are refused. Turn off “Read-only profile” to change it.
@@ -67,3 +65,11 @@ result-truncated-badge = Truncated at { $count } rows
 action-copy-all = Copy all
 result-copied = Copied
 error-multiple-statements = The editor holds more than one statement. Run them one at a time.
+
+## Status bar
+
+status-bar-connected = { $profile } · { $user }@{ $host }:{ $port }
+status-bar-failed = Connection failed
+status-read-only = read-only
+status-affected = { $count } rows affected
+status-executed = Statement executed

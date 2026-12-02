@@ -18,6 +18,7 @@ use crate::i18n::I18n;
 use crate::message::Message;
 use crate::profile_panel::{button, ProfilePanel};
 use crate::result_list::ResultList;
+use crate::status_bar::{ResultOutcome, ResultStatus};
 use crate::text_input::TextInput;
 use crate::theme::Theme;
 
@@ -123,7 +124,10 @@ impl QueryPanel {
                             let result = Arc::new(result);
                             if !result.columns.is_empty() {
                                 let result = result.clone();
-                                this.list = Some(cx.new(|cx| ResultList::new(result, elapsed, cx)));
+                                let list = cx.new(|cx| ResultList::new(result, cx));
+                                // "Copy all" lives here and follows the list's state.
+                                cx.observe(&list, |_, _, cx| cx.notify()).detach();
+                                this.list = Some(list);
                             }
                             Outcome::Done { result, elapsed }
                         }
@@ -163,19 +167,62 @@ impl QueryPanel {
                     summary = summary.child(line(message.render(i18n), theme.danger));
                 }
             }
-            // Rows carry their own summary bar.
-            Outcome::Done { .. } if self.list.is_some() => {}
-            Outcome::Done { result, elapsed } => {
-                let text = match result.rows_affected {
-                    Some(count) => Message::new("result-affected").arg("count", count),
-                    None => Message::new("result-done"),
-                }
-                .arg("ms", i18n.milliseconds(*elapsed))
-                .render(i18n);
-                summary = summary.child(line(text, theme.muted_foreground));
-            }
+            // The status bar reports a successful run.
+            Outcome::Done { .. } => {}
         }
         summary
+    }
+
+    /// The last successful statement, for the status bar.
+    pub fn status(&self) -> Option<ResultStatus> {
+        let Outcome::Done { result, elapsed } = &self.outcome else {
+            return None;
+        };
+        let outcome = match result.rows_affected {
+            Some(count) => ResultOutcome::Affected(count),
+            None if result.columns.is_empty() => ResultOutcome::Executed,
+            None => ResultOutcome::Rows {
+                count: result.rows.len(),
+                truncated: result.truncated,
+            },
+        };
+        Some(ResultStatus {
+            outcome,
+            elapsed: *elapsed,
+            stale: self.running,
+        })
+    }
+
+    /// "Copy all" beside Run, while there are rows to copy.
+    fn render_copy_all(
+        &self,
+        i18n: &I18n,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement> {
+        let list = self.list.clone()?;
+        let copied = list.read(cx).copied();
+        Some(
+            div()
+                .id("copy-all")
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .text_size(px(12.))
+                .cursor_pointer()
+                .text_color(if copied {
+                    theme.success
+                } else {
+                    theme.muted_foreground
+                })
+                .hover(|this| this.bg(theme.row_hover).text_color(theme.foreground))
+                .child(i18n.tr(if copied {
+                    "result-copied"
+                } else {
+                    "action-copy-all"
+                }))
+                .on_click(move |_, _, cx| list.update(cx, |list, cx| list.copy_all(cx))),
+        )
     }
 
     /// The rows (dimmed while the next statement runs), with the loading
@@ -272,7 +319,9 @@ impl Render for QueryPanel {
                             .text_size(px(11.))
                             .text_color(theme.muted_foreground)
                             .child(i18n.tr("run-hint")),
-                    ),
+                    )
+                    .child(div().flex_1())
+                    .children(self.render_copy_all(&i18n, &theme, cx)),
             )
             .child(self.render_summary(&i18n, &theme))
             .children(self.render_results(&theme))
