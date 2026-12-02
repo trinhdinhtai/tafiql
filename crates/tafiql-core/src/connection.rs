@@ -13,9 +13,11 @@ use tokio::sync::Mutex;
 use tokio_postgres::error::{ErrorPosition, SqlState};
 use tokio_postgres::{Client, SimpleQueryMessage};
 
+use crate::pg_window::{qualified, window_sql};
 use crate::profile::{ConnectionProfile, SslMode};
 use crate::rows::Rows;
 use crate::statement::{classify, is_cursor_query, statement_count, StatementKind};
+use crate::table::{ColumnInfo, TableInfo, TableRef, WindowQuery};
 
 /// How many rows a result shows before it is cut off as truncated.
 pub const DEFAULT_ROW_CAP: usize = 1000;
@@ -87,14 +89,33 @@ pub enum QueryError {
     ConnectionLost(String),
 }
 
+/// The future every [`Connection`] request returns.
+pub type DbFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, QueryError>> + Send + 'a>>;
+
 /// The future returned by [`Connection::run`].
-pub type RunFuture<'a> = Pin<Box<dyn Future<Output = Result<QueryResult, QueryError>> + Send + 'a>>;
+pub type RunFuture<'a> = DbFuture<'a, QueryResult>;
 
 /// A live, authenticated session to a database. Object-safe, so the UI
 /// holds an `Arc<dyn Connection>` and never names a database (ADR 0003).
 pub trait Connection: Send + Sync {
     /// Run one statement and return at most `row_cap` of its rows.
     fn run<'a>(&'a self, sql: &'a str, row_cap: usize) -> RunFuture<'a>;
+
+    /// Describe `table` for Windowed Fetch: columns, primary key and Row
+    /// Estimate. Never counts rows.
+    fn describe_table<'a>(&'a self, table: &'a TableRef) -> DbFuture<'a, TableInfo>;
+
+    /// Serve one window of `table`, every cell as text, in the order
+    /// `query.sort` (or the primary key) gives.
+    fn fetch_window<'a>(
+        &'a self,
+        table: &'a TableInfo,
+        query: &'a WindowQuery,
+    ) -> DbFuture<'a, Rows>;
+
+    /// Count `table`'s rows exactly. Can be slow on a Large Table: only on
+    /// explicit request.
+    fn count_rows<'a>(&'a self, table: &'a TableRef) -> DbFuture<'a, u64>;
 }
 
 /// Open a [`Connection`] for `profile`: the one place that picks the
@@ -173,10 +194,157 @@ impl PgConnection {
     }
 }
 
+impl PgConnection {
+    /// Columns, primary key and Row Estimate from the catalogs.
+    async fn describe(&self, table: &TableRef) -> Result<TableInfo, QueryError> {
+        let client = self.client.lock().await;
+        let catalog = |e| query_error(e, 0);
+        let relation = client
+            .query_opt(
+                "SELECT c.oid, c.relkind::text FROM pg_catalog.pg_class c \
+                 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+                 WHERE n.nspname = $1 AND c.relname = $2",
+                &[&table.schema, &table.name],
+            )
+            .await
+            .map_err(catalog)?
+            .ok_or_else(|| undefined_table(table))?;
+        let oid: u32 = relation.get(0);
+        let relkind: String = relation.get(1);
+
+        let columns: Vec<ColumnInfo> = client
+            .query(
+                "SELECT attname::text, format_type(atttypid, atttypmod) \
+                 FROM pg_catalog.pg_attribute \
+                 WHERE attrelid = $1 AND attnum > 0 AND NOT attisdropped ORDER BY attnum",
+                &[&oid],
+            )
+            .await
+            .map_err(catalog)?
+            .iter()
+            .map(|row| ColumnInfo {
+                name: row.get(0),
+                type_name: row.get(1),
+            })
+            .collect();
+        let primary_key = client
+            .query(
+                "SELECT a.attname::text FROM pg_catalog.pg_index i \
+                 CROSS JOIN LATERAL unnest(i.indkey::int2[]) WITH ORDINALITY AS k(attnum, ord) \
+                 JOIN pg_catalog.pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum \
+                 WHERE i.indrelid = $1 AND i.indisprimary ORDER BY k.ord",
+                &[&oid],
+            )
+            .await
+            .map_err(catalog)?
+            .iter()
+            .filter_map(|row| {
+                let name: &str = row.get(0);
+                columns.iter().position(|c| c.name == name)
+            })
+            .collect();
+
+        Ok(TableInfo {
+            table: table.clone(),
+            columns,
+            primary_key,
+            row_estimate: planner_estimate(&client, table).await,
+            // Ordinary tables and materialized views have a ctid.
+            has_physical_order: matches!(relkind.as_str(), "r" | "m"),
+        })
+    }
+}
+
 impl Connection for PgConnection {
     fn run<'a>(&'a self, sql: &'a str, row_cap: usize) -> RunFuture<'a> {
         Box::pin(self.run_statement(sql, row_cap))
     }
+
+    fn describe_table<'a>(&'a self, table: &'a TableRef) -> DbFuture<'a, TableInfo> {
+        Box::pin(self.describe(table))
+    }
+
+    fn fetch_window<'a>(
+        &'a self,
+        table: &'a TableInfo,
+        query: &'a WindowQuery,
+    ) -> DbFuture<'a, Rows> {
+        Box::pin(async move {
+            let client = self.client.lock().await;
+            let messages = client
+                .simple_query(&window_sql(table, query))
+                .await
+                .map_err(|e| query_error(e, 0))?;
+            Ok(capped_rows(&messages, query.limit).0)
+        })
+    }
+
+    fn count_rows<'a>(&'a self, table: &'a TableRef) -> DbFuture<'a, u64> {
+        Box::pin(async move {
+            let client = self.client.lock().await;
+            let messages = client
+                .simple_query(&format!("SELECT count(*) FROM {}", qualified(table)))
+                .await
+                .map_err(|e| query_error(e, 0))?;
+            let (rows, _) = capped_rows(&messages, 1);
+            rows.get(0, 0)
+                .and_then(|count| count.parse().ok())
+                .ok_or_else(|| {
+                    local_error(
+                        &SqlState::INTERNAL_ERROR,
+                        "count(*) returned no number".into(),
+                    )
+                })
+        })
+    }
+}
+
+/// The Row Estimate: the planner's guess for reading all of `table`. It
+/// scales the catalog statistics (`reltuples`) to the table's current size,
+/// so it stays sensible before the first ANALYZE, after bulk loads, and for
+/// views; and it never reads a row.
+async fn planner_estimate(client: &Client, table: &TableRef) -> Option<u64> {
+    const PLAN_ROWS: &str = "\"Plan Rows\":";
+    let sql = format!("EXPLAIN (FORMAT JSON) SELECT * FROM {}", qualified(table));
+    let messages = client.simple_query(&sql).await.ok()?;
+    let (rows, _) = capped_rows(&messages, 1);
+    let plan = rows.get(0, 0)?;
+    let rest = plan[plan.find(PLAN_ROWS)? + PLAN_ROWS.len()..].trim_start();
+    let digits = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
+    rest[..digits].parse().ok()
+}
+
+/// A [`QueryError::Database`] raised on this side of the wire, with the
+/// SQLSTATE PostgreSQL would use for it.
+fn local_error(state: &SqlState, message: String) -> QueryError {
+    QueryError::Database {
+        code: state.code().to_string(),
+        message,
+        detail: None,
+        hint: None,
+        position: None,
+    }
+}
+
+/// A request this connection cannot serve.
+pub(crate) fn unsupported(what: &str) -> QueryError {
+    local_error(
+        &SqlState::FEATURE_NOT_SUPPORTED,
+        format!("{what} is not supported by this connection"),
+    )
+}
+
+/// `table` is not there.
+pub(crate) fn undefined_table(table: &TableRef) -> QueryError {
+    local_error(
+        &SqlState::UNDEFINED_TABLE,
+        format!(
+            "relation \"{}.{}\" does not exist",
+            table.schema, table.name
+        ),
+    )
 }
 
 impl PgConnection {

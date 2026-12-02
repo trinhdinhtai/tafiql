@@ -1,0 +1,12 @@
+# Performance Budget ceilings for criterion benchmarks (ADR 0004).
+#
+# `cargo run -p tafiql-core --example bench_gate` fails when a benchmark's
+# mean time exceeds its ceiling, or when a listed benchmark has no result.
+# Ceilings sit about 15x above a Linux dev machine's numbers, so CI runner
+# noise passes while order-of-magnitude regressions (a deep jump that walks
+# the table, a window that materializes more rows) fail.
+
+[ceilings_us]
+"windowed_fetch/open_and_first_screen" = 2000
+"windowed_fetch/scroll_into_next_window" = 2000
+"windowed_fetch/jump_across_the_table" = 2000

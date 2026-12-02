@@ -6394,6 +6394,7 @@ dependencies = [
  "native-tls",
  "postgres-native-tls",
  "serde",
+ "serde_json",
  "tempfile",
  "testcontainers-modules",
  "thiserror 2.0.21",

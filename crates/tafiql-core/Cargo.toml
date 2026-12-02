@@ -19,10 +19,15 @@ toml = "0.9"
 
 [dev-dependencies]
 criterion = { workspace = true }
+serde_json = "1"
 tempfile = "3"
 testcontainers-modules = { version = "0.15", features = ["postgres"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 
 [[bench]]
 name = "smoke"
+harness = false
+
+[[bench]]
+name = "windowed_fetch"
 harness = false
