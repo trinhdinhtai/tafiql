@@ -13,7 +13,7 @@ use tokio::sync::Mutex;
 use tokio_postgres::error::{ErrorPosition, SqlState};
 use tokio_postgres::{Client, SimpleQueryMessage};
 
-use crate::pg_window::window_sql;
+use crate::pg_window::{qualified, window_sql};
 use crate::profile::{ConnectionProfile, SslMode};
 use crate::rows::Rows;
 use crate::statement::{classify, is_cursor_query, statement_count, StatementKind};
@@ -248,7 +248,7 @@ impl PgConnection {
             table: table.clone(),
             columns,
             primary_key,
-            row_estimate: None,
+            row_estimate: planner_estimate(&client, table).await,
             // Ordinary tables and materialized views have a ctid.
             has_physical_order: matches!(relkind.as_str(), "r" | "m"),
         })
@@ -279,9 +279,41 @@ impl Connection for PgConnection {
         })
     }
 
-    fn count_rows<'a>(&'a self, _table: &'a TableRef) -> DbFuture<'a, u64> {
-        Box::pin(async { Err(unsupported("table browsing")) })
+    fn count_rows<'a>(&'a self, table: &'a TableRef) -> DbFuture<'a, u64> {
+        Box::pin(async move {
+            let client = self.client.lock().await;
+            let messages = client
+                .simple_query(&format!("SELECT count(*) FROM {}", qualified(table)))
+                .await
+                .map_err(|e| query_error(e, 0))?;
+            let (rows, _) = capped_rows(&messages, 1);
+            rows.get(0, 0)
+                .and_then(|count| count.parse().ok())
+                .ok_or_else(|| {
+                    local_error(
+                        &SqlState::INTERNAL_ERROR,
+                        "count(*) returned no number".into(),
+                    )
+                })
+        })
     }
+}
+
+/// The Row Estimate: the planner's guess for reading all of `table`. It
+/// scales the catalog statistics (`reltuples`) to the table's current size,
+/// so it stays sensible before the first ANALYZE, after bulk loads, and for
+/// views; and it never reads a row.
+async fn planner_estimate(client: &Client, table: &TableRef) -> Option<u64> {
+    const PLAN_ROWS: &str = "\"Plan Rows\":";
+    let sql = format!("EXPLAIN (FORMAT JSON) SELECT * FROM {}", qualified(table));
+    let messages = client.simple_query(&sql).await.ok()?;
+    let (rows, _) = capped_rows(&messages, 1);
+    let plan = rows.get(0, 0)?;
+    let rest = plan[plan.find(PLAN_ROWS)? + PLAN_ROWS.len()..].trim_start();
+    let digits = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
+    rest[..digits].parse().ok()
 }
 
 /// A [`QueryError::Database`] raised on this side of the wire, with the

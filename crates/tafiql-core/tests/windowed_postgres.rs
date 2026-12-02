@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use tafiql_core::{
-    BrowseMode, Connection, ConnectionProfile, Sort, SortDirection, SslMode, TableRef,
+    BrowseMode, Connection, ConnectionProfile, QueryError, Sort, SortDirection, SslMode, TableRef,
     WindowedTable,
 };
 use testcontainers_modules::postgres::Postgres;
@@ -174,4 +174,48 @@ async fn a_table_or_view_without_a_primary_key_falls_back_to_offset_windows_and_
         let all: Vec<i32> = (301 - expected..=300).collect();
         assert_eq!(ats, all, "{name}: every row exactly once");
     }
+}
+
+#[tokio::test]
+#[ignore = "needs Docker (testcontainers)"]
+async fn opening_reports_a_row_estimate_from_statistics_and_counts_exactly_only_on_request() {
+    let (_pg, conn) = postgres_with(
+        "CREATE TABLE analyzed (id int PRIMARY KEY);
+         INSERT INTO analyzed SELECT generate_series(1, 20000);
+         ANALYZE analyzed;
+         CREATE TABLE fresh (id int PRIMARY KEY);
+         INSERT INTO fresh SELECT generate_series(1, 20000)",
+    )
+    .await;
+
+    let mut analyzed = WindowedTable::open(conn.clone(), &TableRef::new("public", "analyzed"))
+        .await
+        .unwrap();
+    assert_eq!(analyzed.row_estimate(), Some(20_000));
+    assert_eq!(analyzed.known_len(), None, "opening never counts");
+    assert_eq!(analyzed.exact_count().await.unwrap(), 20_000);
+    assert_eq!(analyzed.known_len(), Some(20_000));
+
+    // Never analyzed: the planner still estimates from the table's size.
+    let fresh = WindowedTable::open(conn, &TableRef::new("public", "fresh"))
+        .await
+        .unwrap();
+    let estimate = fresh.row_estimate().expect("an estimate");
+    assert!((10_000..=40_000).contains(&estimate), "estimate {estimate}");
+}
+
+#[tokio::test]
+#[ignore = "needs Docker (testcontainers)"]
+async fn opening_a_table_that_does_not_exist_says_so() {
+    let (_pg, conn) = postgres_with("").await;
+
+    let err = WindowedTable::open(conn, &TableRef::new("public", "nope"))
+        .await
+        .err()
+        .unwrap();
+
+    assert!(
+        matches!(&err, QueryError::Database { code, .. } if code == "42P01"),
+        "{err:?}"
+    );
 }
