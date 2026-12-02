@@ -14,3 +14,11 @@ criterion = "0.7"
 [profile.bench]
 # Keep debug symbols so criterion flamegraphs stay readable.
 debug = true
+
+# The Postgres wire-protocol decoders sit on every query's hot path; even
+# debug builds optimize them so measured query times stay representative.
+[profile.dev.package.tokio-postgres]
+opt-level = 3
+
+[profile.dev.package.postgres-protocol]
+opt-level = 3
