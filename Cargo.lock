@@ -6388,6 +6388,7 @@ dependencies = [
 name = "tafiql-core"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "criterion",
  "dirs 6.0.0",
  "keyring",
