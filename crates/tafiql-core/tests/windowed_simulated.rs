@@ -322,3 +322,61 @@ async fn the_scroll_length_grows_past_a_low_estimate_while_rows_keep_coming() {
     no_estimate.load(0..1).await.unwrap();
     assert!(no_estimate.scroll_len() > 10);
 }
+
+#[tokio::test]
+async fn sorting_by_score_serves_every_row_once_in_score_then_id_order_across_windows() {
+    // 25,000 rows: score repeats every 10,000 ids, so ties span windows.
+    for direction in [SortDirection::Ascending, SortDirection::Descending] {
+        let mut table = WindowedTable::open(simulated(25_000), &SimulatedSource::table())
+            .await
+            .unwrap()
+            .with_windows(700, 4);
+        table.set_sort(Some(Sort {
+            column: 2,
+            direction,
+        }));
+
+        let mut seen = Vec::with_capacity(25_000);
+        for first in (0..25_000).step_by(700) {
+            table.load(first..first + 700).await.unwrap();
+            for index in first..(first + 700).min(25_000) {
+                let row = row(&table, index).unwrap();
+                let id: u64 = row[0].parse().unwrap();
+                seen.push(((id % 10_000) as f64 / 100.0, id, row[2].clone()));
+            }
+        }
+        assert!(table.row(25_000).is_none());
+
+        let mut expected = seen.clone();
+        expected.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        if direction == SortDirection::Descending {
+            expected.reverse();
+        }
+        assert_eq!(seen, expected, "{direction:?}");
+        let mut ids: Vec<u64> = seen.iter().map(|s| s.1).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, (1..=25_000).collect::<Vec<_>>(), "every row once");
+        // The cell is the score the id gives.
+        assert!(seen
+            .iter()
+            .all(|(score, _, text)| text.parse::<f64>().unwrap() == *score));
+    }
+}
+
+#[tokio::test]
+async fn a_jump_deep_into_a_score_sort_serves_the_right_rows() {
+    let mut table = WindowedTable::open(simulated(10_000_000), &SimulatedSource::table())
+        .await
+        .unwrap();
+    table.set_sort(Some(Sort {
+        column: 2,
+        direction: SortDirection::Ascending,
+    }));
+    // Score 0.00 holds ids 10000, 20000, …, 10,000,000: 1,000 rows. Then
+    // score 0.01 starts with id 1.
+    table.load(999..1_001).await.unwrap();
+    assert_eq!(row(&table, 999).unwrap()[0], "10000000");
+    assert_eq!(row(&table, 1_000).unwrap()[0], "1");
+    table.load(9_999_999..10_000_000).await.unwrap();
+    assert_eq!(row(&table, 9_999_999).unwrap()[0], "9999999");
+}
