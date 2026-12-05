@@ -1,7 +1,7 @@
 //! How the Result Grid and the Cell Viewer present single values.
 
 use chrono::FixedOffset;
-use tafiql_core::{hex_dump, in_time_zone, in_utc, pretty_json};
+use tafiql_core::{hex_dump, in_time_zone, in_utc, pretty_json, ValueKind};
 
 #[test]
 fn json_is_pretty_printed_keeping_key_order_and_exact_numbers() {
@@ -67,4 +67,38 @@ fn a_timestamp_in_any_session_time_zone_shows_as_utc() {
         Some("2026-12-05 09:56:25.5+00")
     );
     assert_eq!(in_utc("infinity"), None);
+}
+
+#[test]
+fn a_value_kind_comes_from_the_type_as_either_the_wire_or_the_catalog_spells_it() {
+    for (type_name, kind) in [
+        ("int4", ValueKind::Number),
+        ("bigint", ValueKind::Number),
+        ("numeric(10,2)", ValueKind::Number),
+        ("double precision", ValueKind::Number),
+        ("bool", ValueKind::Bool),
+        ("boolean", ValueKind::Bool),
+        ("timestamptz", ValueKind::Timestamptz),
+        ("timestamp with time zone", ValueKind::Timestamptz),
+        ("timestamp without time zone", ValueKind::Text),
+        ("jsonb", ValueKind::Json),
+        ("json", ValueKind::Json),
+        ("bytea", ValueKind::Bytea),
+        ("character varying(20)", ValueKind::Text),
+        ("", ValueKind::Text),
+    ] {
+        assert_eq!(ValueKind::of(type_name), kind, "{type_name}");
+    }
+}
+
+#[test]
+fn json_and_bytea_have_a_formatted_view_and_other_kinds_do_not() {
+    assert_eq!(
+        ValueKind::Json.formatted(r#"{"a":1}"#).as_deref(),
+        Some("{\n  \"a\": 1\n}")
+    );
+    // The dump's layout is pinned by the hex_dump tests above.
+    assert_eq!(ValueKind::Bytea.formatted(r"\x41"), hex_dump(r"\x41"));
+    assert!(ValueKind::Bytea.formatted(r"\x41").is_some());
+    assert_eq!(ValueKind::Text.formatted(r#"{"a":1}"#), None);
 }
