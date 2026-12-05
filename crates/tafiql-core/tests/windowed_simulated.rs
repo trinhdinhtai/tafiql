@@ -296,7 +296,11 @@ async fn the_scroll_length_is_the_row_estimate_until_the_end_is_seen() {
     assert_eq!(table.scroll_len(), 1_000);
 
     table.load(95..105).await.unwrap();
-    assert_eq!(table.scroll_len(), 100, "the end was reached: the exact length wins");
+    assert_eq!(
+        table.scroll_len(),
+        100,
+        "the end was reached: the exact length wins"
+    );
 }
 
 #[tokio::test]
@@ -311,7 +315,10 @@ async fn the_scroll_length_grows_past_a_low_estimate_while_rows_keep_coming() {
     );
 
     let mut no_estimate = mis_estimated(1_000, None).await;
-    assert!(no_estimate.scroll_len() > 0, "unknown size still scrolls to the first window");
+    assert!(
+        no_estimate.scroll_len() > 0,
+        "unknown size still scrolls to the first window"
+    );
     no_estimate.load(0..1).await.unwrap();
     assert!(no_estimate.scroll_len() > 10);
 }

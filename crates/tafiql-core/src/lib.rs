@@ -7,6 +7,7 @@
 mod connection;
 mod pg_window;
 mod profile;
+mod result_sort;
 mod rows;
 mod simulated_source;
 mod statement;

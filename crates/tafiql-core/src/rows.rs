@@ -19,7 +19,7 @@ pub struct Rows {
 
 impl Rows {
     /// Empty rows of `width` cells each.
-    pub(crate) fn with_width(width: usize) -> Self {
+    pub fn with_width(width: usize) -> Self {
         Self {
             width,
             ..Self::default()
@@ -27,7 +27,7 @@ impl Rows {
     }
 
     /// Append one row; `cells` must yield exactly `width` values.
-    pub(crate) fn push_row<'a>(&mut self, cells: impl IntoIterator<Item = Option<&'a str>>) {
+    pub fn push_row<'a>(&mut self, cells: impl IntoIterator<Item = Option<&'a str>>) {
         for cell in cells {
             self.cells.push(cell.map(|text| {
                 let start = self.text.len() as u32;
