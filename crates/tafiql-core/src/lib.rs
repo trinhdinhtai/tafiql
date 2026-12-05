@@ -16,7 +16,7 @@ mod statement;
 mod table;
 mod windowed;
 
-pub use cell_format::{hex_dump, in_time_zone, pretty_json};
+pub use cell_format::{hex_dump, in_local_time, in_time_zone, in_utc, pretty_json};
 pub use connection::{
     connect, line_and_column, ConnectError, Connection, DbFuture, PgConnection, QueryError,
     QueryResult, RunFuture, DEFAULT_ROW_CAP,

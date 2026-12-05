@@ -1,7 +1,7 @@
 //! How the Result Grid and the Cell Viewer present single values.
 
 use chrono::FixedOffset;
-use tafiql_core::{hex_dump, in_time_zone, pretty_json};
+use tafiql_core::{hex_dump, in_time_zone, in_utc, pretty_json};
 
 #[test]
 fn json_is_pretty_printed_keeping_key_order_and_exact_numbers() {
@@ -54,4 +54,17 @@ fn values_that_are_not_timestamps_do_not_convert() {
     let utc = FixedOffset::east_opt(0).unwrap();
     assert_eq!(in_time_zone("infinity", &utc), None);
     assert_eq!(in_time_zone("2026-12-05", &utc), None);
+}
+
+#[test]
+fn a_timestamp_in_any_session_time_zone_shows_as_utc() {
+    assert_eq!(
+        in_utc("2026-12-05 16:56:25+07").as_deref(),
+        Some("2026-12-05 09:56:25+00")
+    );
+    assert_eq!(
+        in_utc("2026-12-05 15:26:25.5+05:30").as_deref(),
+        Some("2026-12-05 09:56:25.5+00")
+    );
+    assert_eq!(in_utc("infinity"), None);
 }

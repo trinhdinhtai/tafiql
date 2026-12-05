@@ -69,3 +69,24 @@ where
             .to_string(),
     )
 }
+
+/// A `timestamptz` (see [`in_time_zone`]) the way PostgreSQL prints it in
+/// UTC (`2026-12-05 09:56:25.5+00`), whatever the session's time zone, so
+/// the grid shows timestamps as stored without changing the session.
+pub fn in_utc(text: &str) -> Option<String> {
+    let at = DateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S%.f%#z")
+        .ok()?
+        .with_timezone(&chrono::Utc);
+    let fraction = format!("{:09}", at.timestamp_subsec_nanos());
+    let fraction = fraction.trim_end_matches('0');
+    let dot = if fraction.is_empty() { "" } else { "." };
+    Some(format!(
+        "{}{dot}{fraction}+00",
+        at.format("%Y-%m-%d %H:%M:%S")
+    ))
+}
+
+/// A `timestamptz` (see [`in_time_zone`]) in this machine's local time.
+pub fn in_local_time(text: &str) -> Option<String> {
+    in_time_zone(text, &chrono::Local)
+}
