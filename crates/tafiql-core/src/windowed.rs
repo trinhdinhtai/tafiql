@@ -21,7 +21,10 @@ pub const DEFAULT_CACHED_WINDOWS: usize = 16;
 /// A table opened for Windowed Fetch.
 pub struct WindowedTable {
     conn: Arc<dyn Connection>,
-    info: TableInfo,
+    info: Arc<TableInfo>,
+    /// Bumped whenever loaded rows are dropped, so a window fetched before
+    /// then is recognized as stale when it arrives.
+    generation: u64,
     sort: Option<Sort>,
     window_rows: usize,
     cached_windows: usize,
@@ -35,23 +38,32 @@ pub struct WindowedTable {
     key_columns: Vec<usize>,
     /// The exact row count, once a window has reached the end.
     len: Option<u64>,
+    /// Rows known to exist: the end of the furthest window fetched.
+    seen: u64,
 }
 
 impl WindowedTable {
     /// Open `table`: describe it, fetch no rows.
     pub async fn open(conn: Arc<dyn Connection>, table: &TableRef) -> Result<Self, QueryError> {
         let info = conn.describe_table(table).await?;
-        Ok(Self {
+        Ok(Self::from_info(conn, info))
+    }
+
+    /// A table already described by `conn`.
+    pub(crate) fn from_info(conn: Arc<dyn Connection>, info: TableInfo) -> Self {
+        Self {
             key_columns: info.key_columns(None),
             anchors: BTreeMap::new(),
             conn,
-            info,
+            info: Arc::new(info),
+            generation: 0,
             sort: None,
             window_rows: DEFAULT_WINDOW_ROWS,
             cached_windows: DEFAULT_CACHED_WINDOWS,
             windows: VecDeque::new(),
             len: None,
-        })
+            seen: 0,
+        }
     }
 
     /// Use windows of `window_rows` rows and keep at most `cached_windows`
@@ -60,9 +72,15 @@ impl WindowedTable {
     pub fn with_windows(mut self, window_rows: usize, cached_windows: usize) -> Self {
         self.window_rows = window_rows.max(1);
         self.cached_windows = cached_windows.max(1);
+        self.drop_rows();
+        self
+    }
+
+    /// Forget every loaded window; fetches already under way go stale.
+    fn drop_rows(&mut self) {
         self.windows.clear();
         self.anchors.clear();
-        self
+        self.generation += 1;
     }
 
     /// Rows held in memory right now.
@@ -89,6 +107,16 @@ impl WindowedTable {
         self.len
     }
 
+    /// How many rows a view should let the user scroll through: the exact
+    /// length once known, else the Row Estimate, stretched a window past
+    /// the furthest rows seen so a low estimate never walls off the rest.
+    pub fn scroll_len(&self) -> u64 {
+        self.len.unwrap_or_else(|| {
+            let beyond_seen = self.seen + self.window_rows as u64;
+            self.row_estimate().unwrap_or(0).max(beyond_seen)
+        })
+    }
+
     /// Count the rows exactly. Can be slow on a Large Table, so it runs
     /// only when asked.
     pub async fn exact_count(&mut self) -> Result<u64, QueryError> {
@@ -107,16 +135,27 @@ impl WindowedTable {
     pub fn set_sort(&mut self, sort: Option<Sort>) {
         self.sort = sort;
         self.key_columns = self.info.key_columns(sort);
-        self.windows.clear();
-        self.anchors.clear();
+        self.drop_rows();
     }
 
     /// Make sure the rows in `rows` are loaded, fetching the windows that
     /// cover them. A range wider than the cache loads only as many windows
     /// from its start as the cache holds.
     pub async fn load(&mut self, rows: Range<u64>) -> Result<(), QueryError> {
+        while let Some(request) = self.next_request(rows.clone()) {
+            let fetched = request.fetch().await?;
+            self.insert(fetched);
+        }
+        Ok(())
+    }
+
+    /// The first window still missing for the rows in `rows`, as a request
+    /// that runs on its own: fetch it anywhere, then hand the result to
+    /// [`insert`](Self::insert). `None` once they are all loaded. Loaded
+    /// windows in the range count as just used.
+    pub fn next_request(&mut self, rows: Range<u64>) -> Option<WindowRequest> {
         if rows.is_empty() {
-            return Ok(());
+            return None;
         }
         let size = self.window_rows as u64;
         let first = rows.start / size;
@@ -131,30 +170,52 @@ impl WindowedTable {
                 self.windows.push_back(hit);
                 continue;
             }
-            let query = self.query_for(window);
-            let fetched = self.conn.fetch_window(&self.info, &query).await?;
-            // The window asked for one row more than it holds: without that
-            // row, the table ends here. An empty window past the top only
-            // says the end is somewhere before it, not where.
-            let ends_here = fetched.len() <= self.window_rows;
-            if ends_here && (!fetched.is_empty() || window == 0) {
-                self.len = Some(window * size + fetched.len() as u64);
-            }
-            let held = fetched.len().min(self.window_rows);
-            if self.browse_mode() == BrowseMode::Keyset && held > 0 {
-                let last = held - 1;
-                let key = self
-                    .key_columns
-                    .iter()
-                    .map(|&col| fetched.get(last, col).map(str::to_string));
-                self.anchors.insert(window, key.collect());
-            }
-            if self.windows.len() == self.cached_windows {
-                self.windows.pop_front();
-            }
-            self.windows.push_back((window, fetched));
+            return Some(WindowRequest {
+                conn: self.conn.clone(),
+                info: self.info.clone(),
+                query: self.query_for(window),
+                window,
+                generation: self.generation,
+            });
         }
-        Ok(())
+        None
+    }
+
+    /// Take in a window fetched from a [`WindowRequest`]. A window fetched
+    /// before the loaded rows were last dropped (a new sort) is ignored.
+    pub fn insert(&mut self, fetched: FetchedWindow) {
+        let FetchedWindow {
+            window,
+            generation,
+            rows: fetched,
+        } = fetched;
+        if generation != self.generation {
+            return;
+        }
+        let size = self.window_rows as u64;
+        // The window asked for one row more than it holds: without that
+        // row, the table ends here. An empty window past the top only
+        // says the end is somewhere before it, not where.
+        let ends_here = fetched.len() <= self.window_rows;
+        if ends_here && (!fetched.is_empty() || window == 0) {
+            self.len = Some(window * size + fetched.len() as u64);
+        }
+        let held = fetched.len().min(self.window_rows);
+        self.seen = self.seen.max(window * size + held as u64);
+        if self.browse_mode() == BrowseMode::Keyset && held > 0 {
+            let last = held - 1;
+            let key = self
+                .key_columns
+                .iter()
+                .map(|&col| fetched.get(last, col).map(str::to_string));
+            self.anchors.insert(window, key.collect());
+        }
+        // The same window fetched twice replaces itself.
+        self.windows.retain(|(k, _)| *k != window);
+        if self.windows.len() == self.cached_windows {
+            self.windows.pop_front();
+        }
+        self.windows.push_back((window, fetched));
     }
 
     /// The request for window `window`. Keyset mode continues from the
@@ -186,6 +247,35 @@ impl WindowedTable {
         let row = (index % size) as usize;
         (row < rows.len()).then_some(RowView { rows, row })
     }
+}
+
+/// One window to fetch, from [`WindowedTable::next_request`]. It owns what
+/// the fetch needs, so it can run on another task while the table keeps
+/// serving the rows it has.
+pub struct WindowRequest {
+    conn: Arc<dyn Connection>,
+    info: Arc<TableInfo>,
+    query: WindowQuery,
+    window: u64,
+    generation: u64,
+}
+
+impl WindowRequest {
+    pub async fn fetch(self) -> Result<FetchedWindow, QueryError> {
+        let rows = self.conn.fetch_window(&self.info, &self.query).await?;
+        Ok(FetchedWindow {
+            window: self.window,
+            generation: self.generation,
+            rows,
+        })
+    }
+}
+
+/// A fetched window, for [`WindowedTable::insert`].
+pub struct FetchedWindow {
+    window: u64,
+    generation: u64,
+    rows: Rows,
 }
 
 /// One loaded row.

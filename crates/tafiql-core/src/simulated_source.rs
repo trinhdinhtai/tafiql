@@ -78,7 +78,7 @@ impl SimulatedSource {
         Row {
             id,
             name: format!("user_{id:08}"),
-            score: ((id % 10_000) as f64) / 100.0,
+            score: ((id % SCORE_CYCLE) as f64) / 100.0,
         }
     }
 
@@ -89,6 +89,12 @@ impl SimulatedSource {
     }
 
     fn check_table(table: &TableRef) -> Result<(), QueryError> {
+        // Its search path holds only `public`.
+        let table = &if table.is_qualified() {
+            table.clone()
+        } else {
+            TableRef::new("public", table.name.clone())
+        };
         if *table == Self::table() {
             Ok(())
         } else {
@@ -114,48 +120,96 @@ impl SimulatedSource {
         }
     }
 
-    /// The ids of one window, in window order. `name` sorts exactly like
-    /// `id` (it is the zero-padded id), so both are served; `score` is not.
+    /// The ids of one window, in window order. Every row's place in a sort
+    /// follows from its id alone, so a window at any depth costs only its
+    /// own rows: `id` and `name` (the zero-padded id) sort by id; `score`
+    /// sorts by `(score, id)`, its values repeating every [`SCORE_CYCLE`]
+    /// ids.
     fn window_ids(&self, query: &WindowQuery) -> Result<Vec<u64>, QueryError> {
-        let descending = match query.sort {
-            None => false,
-            Some(Sort {
-                column: 0 | 1,
-                direction,
-            }) => direction == SortDirection::Descending,
-            Some(_) => return Err(unsupported("sorting the simulated table by score")),
+        let (by_score, descending) = match query.sort {
+            None => (false, false),
+            Some(Sort { column, direction }) => {
+                (column == 2, direction == SortDirection::Descending)
+            }
+        };
+        let n = self.row_count;
+        // Position in ascending order, and back.
+        let position = |id: u64| {
+            if by_score {
+                self.score_position(id)
+            } else {
+                id - 1
+            }
+        };
+        let id_at = |pos: u64| {
+            if by_score {
+                self.score_id_at(pos)
+            } else {
+                pos + 1
+            }
         };
         // The id is always the last key column.
         let after = match query.after.as_ref().and_then(|key| key.last()) {
             Some(Some(id)) => Some(
                 id.parse::<u64>()
-                    .map_err(|_| unsupported("a keyset key that is not a simulated row id"))?,
+                    .ok()
+                    .filter(|id| (1..=n).contains(id))
+                    .ok_or_else(|| unsupported("a keyset key that is not a simulated row id"))?,
             ),
             Some(None) => return Err(unsupported("a NULL simulated row id")),
             None => None,
         };
-        let limit = query.limit as u64;
-        let ids = if descending {
-            // Ids after `after`, counting down, then `skip` of them skipped.
-            let below = after.map_or(self.row_count, |id| {
-                id.saturating_sub(1).min(self.row_count)
-            });
-            let first = below.saturating_sub(query.skip);
-            let count = limit.min(first);
-            (first - count + 1..=first).rev().collect()
+        // Positions in window order: ascending, or counted from the end.
+        let start = after
+            .map_or(0, |id| {
+                let pos = position(id);
+                (if descending { n - 1 - pos } else { pos }) + 1
+            })
+            .saturating_add(query.skip);
+        let end = start.saturating_add(query.limit as u64).min(n);
+        Ok((start..end)
+            .map(|p| id_at(if descending { n - 1 - p } else { p }))
+            .collect())
+    }
+
+    // Ordered by `(score, id)`, rows group by `id % SCORE_CYCLE`: first
+    // residue 0 (ids SCORE_CYCLE, 2 × SCORE_CYCLE, …), then 1, 2, …. With
+    // `row_count = q × SCORE_CYCLE + m`, residue 0 holds q ids, residues
+    // 1..=m hold q + 1 and the rest q.
+
+    /// Where `id` sits when rows are ordered by `(score, id)` ascending.
+    fn score_position(&self, id: u64) -> u64 {
+        let (q, m) = (self.row_count / SCORE_CYCLE, self.row_count % SCORE_CYCLE);
+        let residue = id % SCORE_CYCLE;
+        if residue == 0 {
+            return id / SCORE_CYCLE - 1;
+        }
+        // Residue 0, then residues 1..residue.
+        let before = q + (residue - 1) * q + (residue - 1).min(m);
+        before + id / SCORE_CYCLE
+    }
+
+    /// The id at `position` when rows are ordered by `(score, id)` ascending.
+    fn score_id_at(&self, position: u64) -> u64 {
+        let (q, m) = (self.row_count / SCORE_CYCLE, self.row_count % SCORE_CYCLE);
+        if position < q {
+            return (position + 1) * SCORE_CYCLE;
+        }
+        let rest = position - q;
+        // Residues 1..=m hold q + 1 ids each, the rest q.
+        let (residue, nth) = if rest < m * (q + 1) {
+            (1 + rest / (q + 1), rest % (q + 1))
         } else {
-            let first = after
-                .map_or(1, |id| id.saturating_add(1))
-                .saturating_add(query.skip);
-            let last = first
-                .saturating_add(limit)
-                .saturating_sub(1)
-                .min(self.row_count);
-            (first..=last).collect()
+            let rest = rest - m * (q + 1);
+            (m + 1 + rest / q, rest % q)
         };
-        Ok(ids)
+        residue + nth * SCORE_CYCLE
     }
 }
+
+/// Scores repeat every this many ids: a row's score is `id % SCORE_CYCLE`
+/// hundredths.
+const SCORE_CYCLE: u64 = 10_000;
 
 /// The simulated source as a database: one table, served in windows.
 impl Connection for SimulatedSource {

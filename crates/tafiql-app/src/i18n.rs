@@ -105,6 +105,24 @@ impl I18n {
         }
     }
 
+    /// A count with its thousands grouped the way the UI language groups
+    /// them: `9,800,000` in English, `9.800.000` in Vietnamese.
+    pub fn count(&self, count: u64) -> String {
+        let separator = match self.language {
+            UiLanguage::English => ',',
+            UiLanguage::Vietnamese => '.',
+        };
+        let digits = count.to_string();
+        let mut grouped = String::with_capacity(digits.len() + digits.len() / 3);
+        for (i, digit) in digits.chars().enumerate() {
+            if i > 0 && (digits.len() - i).is_multiple_of(3) {
+                grouped.push(separator);
+            }
+            grouped.push(digit);
+        }
+        grouped
+    }
+
     /// Switch between English and Vietnamese.
     pub fn toggle_language(&mut self) {
         self.set_language(self.language.toggled());
