@@ -7,7 +7,7 @@ mod i18n;
 mod message;
 mod profile_panel;
 mod query_panel;
-mod result_list;
+mod result_grid;
 mod status_bar;
 mod text_input;
 mod theme;
@@ -30,7 +30,7 @@ fn main() {
         gpui_tokio_bridge::init(cx);
         text_input::bind_keys(cx);
         query_panel::bind_keys(cx);
-        result_list::bind_keys(cx);
+        result_grid::bind_keys(cx);
         cx.bind_keys([
             KeyBinding::new("tab", FocusNext, None),
             KeyBinding::new("shift-tab", FocusPrevious, None),
@@ -180,7 +180,7 @@ impl Render for Workspace {
             )
             .child(status_bar::render(
                 self.profiles.read(cx).status(),
-                self.query.read(cx).status(),
+                self.query.read(cx).status(cx),
                 &i18n,
                 &theme,
             ))

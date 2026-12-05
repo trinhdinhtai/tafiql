@@ -1,23 +1,30 @@
 //! The basic SQL editor and its results (user stories 10–12).
 //!
-//! The statement runs on the background tokio runtime; at most
-//! [`DEFAULT_ROW_CAP`] rows come back and render in a simple virtualized
-//! list (the real Result Grid is T5). Errors show inline under the editor.
+//! The statement runs on the background tokio runtime and its rows show in
+//! the Result Grid: windowed when the statement orders a whole table by a
+//! unique key, else at most [`DEFAULT_ROW_CAP`] rows with a notice when cut
+//! off. Errors show inline under the editor.
+//!
+//! Setting `TAFIQL_SIMULATED` opens the simulated 10M-row table at start,
+//! no database needed: the manual check for scrolling a Large Table.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    actions, div, prelude::*, px, Animation, AnimationExt, App, Context, Entity, KeyBinding, Task,
-    Window,
+    actions, div, prelude::*, px, Animation, AnimationExt, App, Context, Entity, KeyBinding, Rgba,
+    Subscription, Task, Window,
 };
 use gpui_tokio_bridge::Tokio;
-use tafiql_core::{line_and_column, QueryError, QueryResult, StatementKind, DEFAULT_ROW_CAP};
+use tafiql_core::{
+    line_and_column, open_query, Opened, QueryError, QueryResult, SimulatedSource, StatementKind,
+    WindowedTable, DEFAULT_ROW_CAP,
+};
 
 use crate::i18n::I18n;
 use crate::message::Message;
 use crate::profile_panel::{button, ProfilePanel};
-use crate::result_list::ResultList;
+use crate::result_grid::ResultGrid;
 use crate::status_bar::{ResultOutcome, ResultStatus};
 use crate::text_input::TextInput;
 use crate::theme::Theme;
@@ -36,7 +43,9 @@ pub fn bind_keys(cx: &mut App) {
 enum Outcome {
     Idle,
     Done {
-        result: Arc<QueryResult>,
+        /// The rows, for a statement that ran; `None` when the result is
+        /// windowed and the grid holds it.
+        result: Option<Arc<QueryResult>>,
         elapsed: Duration,
     },
     /// One message per line: the error, then where, then any hint.
@@ -53,26 +62,65 @@ pub struct QueryPanel {
     outcome: Outcome,
     /// The rows of the last result that had columns. Kept while the next
     /// statement runs, so the area never empties and refills.
-    list: Option<Entity<ResultList>>,
+    grid: Option<Entity<ResultGrid>>,
     running: bool,
     /// The run outlasted [`LOADING_DELAY`]: show the loading indicator.
     slow: bool,
     _run_task: Option<Task<()>>,
     _slow_task: Option<Task<()>>,
+    _grid_subscriptions: Vec<Subscription>,
 }
 
 impl QueryPanel {
     pub fn new(profiles: Entity<ProfilePanel>, cx: &mut Context<Self>) -> Self {
-        Self {
+        let mut panel = Self {
             profiles,
             editor: cx.new(|cx| TextInput::new("editor-placeholder", cx).multiline()),
             outcome: Outcome::Idle,
-            list: None,
+            grid: None,
             running: false,
             slow: false,
             _run_task: None,
             _slow_task: None,
+            _grid_subscriptions: Vec::new(),
+        };
+        if std::env::var_os("TAFIQL_SIMULATED").is_some() {
+            panel.open_simulated(cx);
         }
+        panel
+    }
+
+    /// Open the simulated 10M-row table, as a windowed result.
+    fn open_simulated(&mut self, cx: &mut Context<Self>) {
+        let opening = Tokio::spawn(cx, async {
+            let started = Instant::now();
+            let source = Arc::new(SimulatedSource::ten_million_rows());
+            let table = WindowedTable::open(source, &SimulatedSource::table()).await;
+            (table, started.elapsed())
+        });
+        self._run_task = Some(cx.spawn(async move |this, cx| {
+            if let Ok((Ok(table), elapsed)) = opening.await {
+                this.update(cx, |this, cx| {
+                    let grid = cx.new(|cx| ResultGrid::windowed(table, cx));
+                    this.show_grid(grid, cx);
+                    this.outcome = Outcome::Done {
+                        result: None,
+                        elapsed,
+                    };
+                    cx.notify();
+                })
+                .ok();
+            }
+        }));
+    }
+
+    /// Show `grid` under the editor, following its state.
+    fn show_grid(&mut self, grid: Entity<ResultGrid>, cx: &mut Context<Self>) {
+        self._grid_subscriptions = vec![
+            // "Copy all", the notices and the status bar follow the grid.
+            cx.observe(&grid, |_, _, cx| cx.notify()),
+        ];
+        self.grid = Some(grid);
     }
 
     fn run(&mut self, _: &RunQuery, _: &mut Window, cx: &mut Context<Self>) {
@@ -85,7 +133,7 @@ impl QueryPanel {
         }
         let Some(connection) = self.profiles.read(cx).connection() else {
             self.outcome = Outcome::Failed(vec![Message::new("error-not-connected")]);
-            self.list = None;
+            self.grid = None;
             cx.notify();
             return;
         };
@@ -106,8 +154,8 @@ impl QueryPanel {
             let sql = sql.clone();
             async move {
                 let started = Instant::now();
-                let result = connection.run(&sql, DEFAULT_ROW_CAP).await;
-                (result, started.elapsed())
+                let opened = open_query(connection, &sql, DEFAULT_ROW_CAP).await;
+                (opened, started.elapsed())
             }
         });
         self._run_task = Some(cx.spawn(async move |this, cx| {
@@ -117,19 +165,29 @@ impl QueryPanel {
                 this.slow = false;
                 this._slow_task = None;
                 // The old rows are swapped out only now, in one step.
-                this.list = None;
+                this.grid = None;
+                this._grid_subscriptions.clear();
                 this.outcome =
                     match outcome {
-                        Ok((Ok(result), elapsed)) => {
+                        Ok((Ok(Opened::Rows(result)), elapsed)) => {
                             let result = Arc::new(result);
                             if !result.columns.is_empty() {
-                                let result = result.clone();
-                                let list = cx.new(|cx| ResultList::new(result, cx));
-                                // "Copy all" lives here and follows the list's state.
-                                cx.observe(&list, |_, _, cx| cx.notify()).detach();
-                                this.list = Some(list);
+                                let rows = result.clone();
+                                let grid = cx.new(|cx| ResultGrid::capped(rows, cx));
+                                this.show_grid(grid, cx);
                             }
-                            Outcome::Done { result, elapsed }
+                            Outcome::Done {
+                                result: Some(result),
+                                elapsed,
+                            }
+                        }
+                        Ok((Ok(Opened::Windowed(table)), elapsed)) => {
+                            let grid = cx.new(|cx| ResultGrid::windowed(table, cx));
+                            this.show_grid(grid, cx);
+                            Outcome::Done {
+                                result: None,
+                                elapsed,
+                            }
                         }
                         Ok((Err(e), _)) => Outcome::Failed(query_error(&e, &sql)),
                         Err(e) => Outcome::Failed(vec![
@@ -174,17 +232,24 @@ impl QueryPanel {
     }
 
     /// The last successful statement, for the status bar.
-    pub fn status(&self) -> Option<ResultStatus> {
+    pub fn status(&self, cx: &App) -> Option<ResultStatus> {
         let Outcome::Done { result, elapsed } = &self.outcome else {
             return None;
         };
-        let outcome = match result.rows_affected {
-            Some(count) => ResultOutcome::Affected(count),
-            None if result.columns.is_empty() => ResultOutcome::Executed,
-            None => ResultOutcome::Rows {
-                count: result.rows.len(),
-                truncated: result.truncated,
+        let outcome = match result {
+            Some(result) => match result.rows_affected {
+                Some(count) => ResultOutcome::Affected(count),
+                None if result.columns.is_empty() => ResultOutcome::Executed,
+                None => ResultOutcome::Rows(result.rows.len() as u64),
             },
+            None => {
+                let (len, estimate) = self
+                    .grid
+                    .as_ref()
+                    .and_then(|grid| grid.read(cx).windowed_len())
+                    .unwrap_or_default();
+                ResultOutcome::Windowed { len, estimate }
+            }
         };
         Some(ResultStatus {
             outcome,
@@ -200,7 +265,10 @@ impl QueryPanel {
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement> {
-        let list = self.list.clone()?;
+        let list = self.grid.clone()?;
+        if !list.read(cx).can_copy_all() {
+            return None;
+        }
         let copied = list.read(cx).copied();
         Some(
             div()
@@ -227,8 +295,44 @@ impl QueryPanel {
 
     /// The rows (dimmed while the next statement runs), with the loading
     /// indicator centered over them once a run is slow.
+    /// A strip above the grid: why rows stop at the cap, or why a window
+    /// could not be loaded.
+    fn render_notice(&self, i18n: &I18n, theme: &Theme, cx: &App) -> Option<impl IntoElement> {
+        let grid = self.grid.as_ref()?.read(cx);
+        let (text, color, background): (String, Rgba, Rgba) = if let Some(error) = grid.error() {
+            (
+                Message::new("result-fetch-error")
+                    .arg("detail", error)
+                    .render(i18n),
+                theme.danger,
+                theme.panel,
+            )
+        } else if grid.truncated() {
+            (
+                Message::new("result-truncated-notice")
+                    .arg("count", i18n.count(DEFAULT_ROW_CAP as u64))
+                    .render(i18n),
+                theme.warning,
+                theme.warning_background,
+            )
+        } else {
+            return None;
+        };
+        Some(
+            div()
+                .flex_none()
+                .px_3()
+                .py_1p5()
+                .bg(background)
+                .text_color(color)
+                .text_size(px(12.))
+                .when(self.running, |this| this.opacity(DIMMED))
+                .child(text),
+        )
+    }
+
     fn render_results(&self, theme: &Theme) -> Option<impl IntoElement> {
-        if self.list.is_none() && !self.slow {
+        if self.grid.is_none() && !self.slow {
             return None;
         }
         Some(
@@ -236,7 +340,7 @@ impl QueryPanel {
                 .relative()
                 .flex_1()
                 .min_h_0()
-                .children(self.list.clone().map(|list| {
+                .children(self.grid.clone().map(|list| {
                     div()
                         .size_full()
                         .when(self.running, |this| this.opacity(DIMMED))
@@ -324,6 +428,7 @@ impl Render for QueryPanel {
                     .children(self.render_copy_all(&i18n, &theme, cx)),
             )
             .child(self.render_summary(&i18n, &theme))
+            .children(self.render_notice(&i18n, &theme, cx))
             .children(self.render_results(&theme))
     }
 }

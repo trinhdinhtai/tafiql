@@ -37,7 +37,15 @@ pub struct ResultStatus {
 }
 
 pub enum ResultOutcome {
-    Rows { count: usize, truncated: bool },
+    /// Rows held whole: a capped result. Cutting off at the row cap is
+    /// noted above the grid.
+    Rows(u64),
+    /// A windowed result: its exact length once known, else its Row
+    /// Estimate.
+    Windowed {
+        len: Option<u64>,
+        estimate: Option<u64>,
+    },
     Affected(u64),
     Executed,
 }
@@ -62,7 +70,7 @@ pub fn render(
         .text_color(theme.muted_foreground)
         .child(render_connection(connection, i18n, theme))
         .child(div().flex_1())
-        .children(result.map(|result| render_result(result, i18n, theme)))
+        .children(result.map(|result| render_result(result, i18n)))
 }
 
 fn render_connection(connection: ConnectionStatus, i18n: &I18n, theme: &Theme) -> impl IntoElement {
@@ -117,7 +125,7 @@ fn render_connection(connection: ConnectionStatus, i18n: &I18n, theme: &Theme) -
         })
 }
 
-fn render_result(result: ResultStatus, i18n: &I18n, theme: &Theme) -> impl IntoElement {
+fn render_result(result: ResultStatus, i18n: &I18n) -> impl IntoElement {
     let elapsed = Message::new("result-elapsed")
         .arg("ms", i18n.milliseconds(result.elapsed))
         .render(i18n);
@@ -129,21 +137,25 @@ fn render_result(result: ResultStatus, i18n: &I18n, theme: &Theme) -> impl IntoE
         // While the next statement runs, the previous outcome stays, faded.
         .when(result.stale, |this| this.opacity(0.5));
     match result.outcome {
-        ResultOutcome::Rows { count, truncated } => {
-            if truncated {
-                items = items.child(
-                    div().text_color(theme.warning).child(
-                        Message::new("result-truncated-badge")
-                            .arg("count", count)
-                            .render(i18n),
-                    ),
-                );
-            }
+        ResultOutcome::Rows(count)
+        | ResultOutcome::Windowed {
+            len: Some(count), ..
+        } => {
             items = items.child(
                 Message::new("result-row-count")
-                    .arg("count", count)
+                    .arg("count", i18n.count(count))
                     .render(i18n),
             );
+        }
+        ResultOutcome::Windowed {
+            len: None,
+            estimate,
+        } => {
+            items = items.children(estimate.map(|count| {
+                Message::new("result-row-estimate")
+                    .arg("count", i18n.count(count))
+                    .render(i18n)
+            }));
         }
         ResultOutcome::Affected(count) => {
             items = items.child(
