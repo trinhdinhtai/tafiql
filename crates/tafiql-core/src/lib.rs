@@ -4,6 +4,7 @@
 //! `Connection` trait live here so they are testable and benchmarkable
 //! without a window (ADR 0003).
 
+mod cell_format;
 mod connection;
 mod open_query;
 mod pg_window;
@@ -15,6 +16,7 @@ mod statement;
 mod table;
 mod windowed;
 
+pub use cell_format::{hex_dump, in_time_zone, pretty_json};
 pub use connection::{
     connect, line_and_column, ConnectError, Connection, DbFuture, PgConnection, QueryError,
     QueryResult, RunFuture, DEFAULT_ROW_CAP,
