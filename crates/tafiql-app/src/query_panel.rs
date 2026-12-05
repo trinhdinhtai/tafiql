@@ -12,8 +12,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    actions, div, prelude::*, px, Animation, AnimationExt, App, Context, Entity, KeyBinding, Rgba,
-    Subscription, Task, Window,
+    actions, div, prelude::*, px, Animation, AnimationExt, App, Context, DismissEvent, Entity,
+    Focusable, KeyBinding, Rgba, Subscription, Task, Window,
 };
 use gpui_tokio_bridge::Tokio;
 use tafiql_core::{
@@ -21,10 +21,11 @@ use tafiql_core::{
     WindowedTable, DEFAULT_ROW_CAP,
 };
 
+use crate::cell_viewer::CellViewer;
 use crate::i18n::I18n;
 use crate::message::Message;
 use crate::profile_panel::{button, ProfilePanel};
-use crate::result_grid::ResultGrid;
+use crate::result_grid::{OpenCellEvent, ResultGrid};
 use crate::status_bar::{ResultOutcome, ResultStatus};
 use crate::text_input::TextInput;
 use crate::theme::Theme;
@@ -52,6 +53,14 @@ enum Outcome {
     Failed(Vec<Message>),
 }
 
+/// Where focus goes once the window is at hand.
+enum FocusTarget {
+    /// A Cell Viewer that just opened.
+    Viewer,
+    /// Back to the grid when the viewer closes.
+    Grid,
+}
+
 /// A run shorter than this never shows a loading indicator: flashing one
 /// for a 3 ms query is flicker, not feedback.
 const LOADING_DELAY: Duration = Duration::from_millis(150);
@@ -63,12 +72,17 @@ pub struct QueryPanel {
     /// The rows of the last result that had columns. Kept while the next
     /// statement runs, so the area never empties and refills.
     grid: Option<Entity<ResultGrid>>,
+    /// A value open in the Cell Viewer, drawn over the whole window.
+    viewer: Option<Entity<CellViewer>>,
     running: bool,
     /// The run outlasted [`LOADING_DELAY`]: show the loading indicator.
     slow: bool,
     _run_task: Option<Task<()>>,
     _slow_task: Option<Task<()>>,
+    /// Focus moves at the next render, which has the window.
+    pending_focus: Option<FocusTarget>,
     _grid_subscriptions: Vec<Subscription>,
+    _viewer_subscription: Option<Subscription>,
 }
 
 impl QueryPanel {
@@ -78,11 +92,14 @@ impl QueryPanel {
             editor: cx.new(|cx| TextInput::new("editor-placeholder", cx).multiline()),
             outcome: Outcome::Idle,
             grid: None,
+            viewer: None,
             running: false,
             slow: false,
             _run_task: None,
             _slow_task: None,
+            pending_focus: None,
             _grid_subscriptions: Vec::new(),
+            _viewer_subscription: None,
         };
         if std::env::var_os("TAFIQL_SIMULATED").is_some() {
             panel.open_simulated(cx);
@@ -114,13 +131,32 @@ impl QueryPanel {
         }));
     }
 
-    /// Show `grid` under the editor, following its state.
+    /// Show `grid` under the editor, following its state and its requests
+    /// to open a value.
     fn show_grid(&mut self, grid: Entity<ResultGrid>, cx: &mut Context<Self>) {
         self._grid_subscriptions = vec![
             // "Copy all", the notices and the status bar follow the grid.
             cx.observe(&grid, |_, _, cx| cx.notify()),
+            cx.subscribe(&grid, |this, _, OpenCellEvent(cell), cx| {
+                let viewer = cx.new(|cx| CellViewer::new(cell.clone(), cx));
+                this._viewer_subscription =
+                    Some(cx.subscribe(&viewer, |this, _, _: &DismissEvent, cx| {
+                        this.viewer = None;
+                        this._viewer_subscription = None;
+                        this.pending_focus = Some(FocusTarget::Grid);
+                        cx.notify();
+                    }));
+                this.viewer = Some(viewer);
+                this.pending_focus = Some(FocusTarget::Viewer);
+                cx.notify();
+            }),
         ];
         self.grid = Some(grid);
+    }
+
+    /// The Cell Viewer, when a value is open in it.
+    pub fn viewer(&self) -> Option<Entity<CellViewer>> {
+        self.viewer.clone()
     }
 
     fn run(&mut self, _: &RunQuery, _: &mut Window, cx: &mut Context<Self>) {
@@ -391,6 +427,14 @@ impl Render for QueryPanel {
         let theme = Theme::from_appearance(window.appearance());
         let i18n = cx.global::<I18n>().clone();
         let running = self.running;
+        let focus = match self.pending_focus.take() {
+            Some(FocusTarget::Viewer) => self.viewer.as_ref().map(|v| v.focus_handle(cx)),
+            Some(FocusTarget::Grid) => self.grid.as_ref().map(|g| g.focus_handle(cx)),
+            None => None,
+        };
+        if let Some(focus) = focus {
+            window.focus(&focus);
+        }
 
         div()
             .flex()

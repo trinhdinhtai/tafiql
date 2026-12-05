@@ -12,7 +12,8 @@
 //! Rendering rules (M1 spec): NULL is a distinct muted token, never blank;
 //! text is clipped at the cell edge; numbers are right-aligned; booleans
 //! show as Postgres sends them (`t`/`f`); timestamps show as stored (UTC)
-//! with local time in a tooltip.
+//! with local time in a tooltip. Double-click or Enter opens the Cell
+//! Viewer.
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -21,10 +22,10 @@ use std::time::Duration;
 use gpui::{
     actions, div, fill, font, outline, point, prelude::*, px, size, App, BorderStyle, Bounds,
     ClipboardItem, ContentMask, Context, CursorStyle, DispatchPhase, Element, ElementId, Entity,
-    FocusHandle, Focusable, FontStyle, FontWeight, GlobalElementId, Hitbox, HitboxBehavior, Hsla,
-    InspectorElementId, IntoElement, KeyBinding, LayoutId, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, ScrollWheelEvent, SharedString, Style,
-    Task, TextRun, Window,
+    EventEmitter, FocusHandle, Focusable, FontStyle, FontWeight, GlobalElementId, Hitbox,
+    HitboxBehavior, Hsla, InspectorElementId, IntoElement, KeyBinding, LayoutId, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, ScrollWheelEvent,
+    SharedString, Style, Task, TextRun, Window,
 };
 use gpui_tokio_bridge::Tokio;
 use tafiql_core::{
@@ -45,6 +46,7 @@ actions!(
         SelectPageUp,
         SelectPageDown,
         CopyCell,
+        OpenCell
     ]
 );
 
@@ -59,6 +61,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("pageup", SelectPageUp, Some(CONTEXT)),
         KeyBinding::new("pagedown", SelectPageDown, Some(CONTEXT)),
         KeyBinding::new("secondary-c", CopyCell, Some(CONTEXT)),
+        KeyBinding::new("enter", OpenCell, Some(CONTEXT)),
     ]);
 }
 
@@ -146,6 +149,22 @@ impl Source {
         }
     }
 }
+
+/// One value, for the Cell Viewer.
+#[derive(Clone)]
+pub struct CellContent {
+    pub column: SharedString,
+    pub type_name: SharedString,
+    pub kind: ValueKind,
+    /// 1-based, as the gutter shows it.
+    pub row: u64,
+    pub value: Option<String>,
+}
+
+/// The grid asks for a value to be opened in the Cell Viewer.
+pub struct OpenCellEvent(pub CellContent);
+
+impl EventEmitter<OpenCellEvent> for ResultGrid {}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Axis {
@@ -609,6 +628,27 @@ impl ResultGrid {
         }
     }
 
+    fn open_selected(&mut self, _: &OpenCell, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some((row, col)) = self.selected {
+            self.open_cell(row, col, cx);
+        }
+    }
+
+    fn open_cell(&mut self, row: u64, col: usize, cx: &mut Context<Self>) {
+        let CellState::Value(value) = self.source.cell(row, col) else {
+            return;
+        };
+        let column = &self.columns[col];
+        let content = CellContent {
+            column: column.name.clone(),
+            type_name: column.type_name.clone(),
+            kind: column.kind,
+            row: row + 1,
+            value: value.map(str::to_string),
+        };
+        cx.emit(OpenCellEvent(content));
+    }
+
     /// Whether every row is in memory, so "Copy all" can copy them.
     pub fn can_copy_all(&self) -> bool {
         matches!(self.source, Source::Capped { .. })
@@ -651,7 +691,7 @@ impl ResultGrid {
         cx.notify();
     }
 
-    fn mouse_down(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
+    fn mouse_down(&mut self, at: Point<Pixels>, clicks: usize, cx: &mut Context<Self>) {
         match self.hit(at) {
             Hit::HeaderEdge(col) => {
                 self.resizing = Some(Resize {
@@ -663,6 +703,9 @@ impl ResultGrid {
             Hit::Header(col) => self.cycle_sort(col, cx),
             Hit::Cell(row, col) => {
                 self.select(row, col, cx);
+                if clicks == 2 {
+                    self.open_cell(row, col, cx);
+                }
             }
             Hit::Nothing => {}
         }
@@ -1370,7 +1413,7 @@ impl Element for GridElement {
                 {
                     window.focus(&focus);
                     let at = local(event.position);
-                    grid.update(cx, |grid, cx| grid.mouse_down(at, cx));
+                    grid.update(cx, |grid, cx| grid.mouse_down(at, event.click_count, cx));
                 }
             }
         });
@@ -1443,6 +1486,7 @@ impl Render for ResultGrid {
             .on_action(cx.listener(Self::select_page_up))
             .on_action(cx.listener(Self::select_page_down))
             .on_action(cx.listener(Self::copy_cell))
+            .on_action(cx.listener(Self::open_selected))
             .on_mouse_move(cx.listener(Self::on_drag_move))
             .on_mouse_up(
                 MouseButton::Left,
