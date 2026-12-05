@@ -5,6 +5,7 @@
 //! without a window (ADR 0003).
 
 mod connection;
+mod open_query;
 mod pg_window;
 mod profile;
 mod result_sort;
@@ -18,6 +19,7 @@ pub use connection::{
     connect, line_and_column, ConnectError, Connection, DbFuture, PgConnection, QueryError,
     QueryResult, RunFuture, DEFAULT_ROW_CAP,
 };
+pub use open_query::{open_query, Opened};
 pub use profile::{
     default_profiles_path, ConnectionProfile, KeyringSecrets, ProfileStore, SecretStore, SslMode,
     StoreError,

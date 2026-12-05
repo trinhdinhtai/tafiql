@@ -89,6 +89,12 @@ impl SimulatedSource {
     }
 
     fn check_table(table: &TableRef) -> Result<(), QueryError> {
+        // Its search path holds only `public`.
+        let table = &if table.is_qualified() {
+            table.clone()
+        } else {
+            TableRef::new("public", table.name.clone())
+        };
         if *table == Self::table() {
             Ok(())
         } else {

@@ -195,22 +195,36 @@ impl PgConnection {
 }
 
 impl PgConnection {
-    /// Columns, primary key and Row Estimate from the catalogs.
+    /// Columns, primary key and Row Estimate from the catalogs. An
+    /// unqualified table is found through the session's search path, and
+    /// reported with the schema it was found in.
     async fn describe(&self, table: &TableRef) -> Result<TableInfo, QueryError> {
         let client = self.client.lock().await;
         let catalog = |e| query_error(e, 0);
-        let relation = client
-            .query_opt(
-                "SELECT c.oid, c.relkind::text FROM pg_catalog.pg_class c \
-                 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
-                 WHERE n.nspname = $1 AND c.relname = $2",
-                &[&table.schema, &table.name],
-            )
-            .await
-            .map_err(catalog)?
-            .ok_or_else(|| undefined_table(table))?;
+        let relation = if table.is_qualified() {
+            client
+                .query_opt(
+                    "SELECT c.oid, c.relkind::text, n.nspname::text FROM pg_catalog.pg_class c \
+                     JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+                     WHERE n.nspname = $1 AND c.relname = $2",
+                    &[&table.schema, &table.name],
+                )
+                .await
+        } else {
+            client
+                .query_opt(
+                    "SELECT c.oid, c.relkind::text, n.nspname::text FROM pg_catalog.pg_class c \
+                     JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+                     WHERE c.oid = pg_catalog.to_regclass(pg_catalog.quote_ident($1))",
+                    &[&table.name],
+                )
+                .await
+        }
+        .map_err(catalog)?
+        .ok_or_else(|| undefined_table(table))?;
         let oid: u32 = relation.get(0);
         let relkind: String = relation.get(1);
+        let table = &TableRef::new(relation.get::<_, String>(2), table.name.clone());
 
         let columns: Vec<ColumnInfo> = client
             .query(

@@ -6,7 +6,8 @@
 //! does too.
 
 use tafiql_core::{
-    ConnectError, Connection, ConnectionProfile, PgConnection, QueryError, SslMode, StatementKind,
+    open_query, ConnectError, Connection, ConnectionProfile, Opened, PgConnection, QueryError,
+    SslMode, StatementKind, TableRef,
 };
 use testcontainers_modules::postgres::Postgres;
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
@@ -401,4 +402,36 @@ async fn several_statements_at_once_are_refused_before_any_of_them_runs() {
 
     let rows = conn.run("SELECT id FROM t", 10).await.unwrap();
     assert_eq!(rows.rows.to_vec(), [[Some("1".to_string())]]);
+}
+
+#[tokio::test]
+#[ignore = "needs Docker (testcontainers)"]
+async fn an_unqualified_table_is_windowed_from_the_schema_the_search_path_finds() {
+    let (_pg, profile) = start_postgres().await;
+    let conn: std::sync::Arc<dyn Connection> = std::sync::Arc::new(
+        PgConnection::connect(&profile, Some("postgres"))
+            .await
+            .unwrap(),
+    );
+    for sql in [
+        "CREATE TABLE public.items (id int PRIMARY KEY, label text)",
+        "INSERT INTO public.items VALUES (1, 'public')",
+        "CREATE SCHEMA app",
+        "CREATE TABLE app.items (id int PRIMARY KEY, label text)",
+        "INSERT INTO app.items VALUES (1, 'app')",
+        "SET search_path = app, public",
+    ] {
+        conn.run(sql, 1).await.unwrap();
+    }
+
+    let Opened::Windowed(mut table) =
+        open_query(conn.clone(), "SELECT * FROM items ORDER BY id", 10)
+            .await
+            .unwrap()
+    else {
+        panic!("ordered by the primary key: windowed");
+    };
+    assert_eq!(table.info().table, TableRef::new("app", "items"));
+    table.load(0..1).await.unwrap();
+    assert_eq!(table.row(0).unwrap().get(1), Some("app"));
 }

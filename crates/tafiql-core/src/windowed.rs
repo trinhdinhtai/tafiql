@@ -46,7 +46,12 @@ impl WindowedTable {
     /// Open `table`: describe it, fetch no rows.
     pub async fn open(conn: Arc<dyn Connection>, table: &TableRef) -> Result<Self, QueryError> {
         let info = conn.describe_table(table).await?;
-        Ok(Self {
+        Ok(Self::from_info(conn, info))
+    }
+
+    /// A table already described by `conn`.
+    pub(crate) fn from_info(conn: Arc<dyn Connection>, info: TableInfo) -> Self {
+        Self {
             key_columns: info.key_columns(None),
             anchors: BTreeMap::new(),
             conn,
@@ -58,7 +63,7 @@ impl WindowedTable {
             windows: VecDeque::new(),
             len: None,
             seen: 0,
-        })
+        }
     }
 
     /// Use windows of `window_rows` rows and keep at most `cached_windows`
