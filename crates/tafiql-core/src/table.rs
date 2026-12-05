@@ -99,6 +99,21 @@ pub struct Sort {
     pub direction: SortDirection,
 }
 
+impl Sort {
+    /// The sort after a click on the heading of `column`: ascending, then
+    /// descending, then none; a click on another column starts ascending.
+    pub fn after_click(current: Option<Sort>, column: usize) -> Option<Sort> {
+        let direction = match current {
+            Some(sort) if sort.column == column => match sort.direction {
+                SortDirection::Ascending => SortDirection::Descending,
+                SortDirection::Descending => return None,
+            },
+            _ => SortDirection::Ascending,
+        };
+        Some(Sort { column, direction })
+    }
+}
+
 /// A row's keyset key: the text of its [key columns](TableInfo::key_columns),
 /// `None` for NULL.
 pub type Key = Vec<Option<String>>;

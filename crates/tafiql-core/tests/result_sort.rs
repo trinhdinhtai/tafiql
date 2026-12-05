@@ -84,3 +84,20 @@ fn equal_values_keep_their_original_order() {
         .collect();
     assert_eq!(tags, ["first", "second", "x"]);
 }
+
+#[test]
+fn clicking_a_heading_sorts_ascending_then_descending_then_not_at_all() {
+    let asc = |column| Sort {
+        column,
+        direction: SortDirection::Ascending,
+    };
+    let desc = |column| Sort {
+        column,
+        direction: SortDirection::Descending,
+    };
+    assert_eq!(Sort::after_click(None, 2), Some(asc(2)));
+    assert_eq!(Sort::after_click(Some(asc(2)), 2), Some(desc(2)));
+    assert_eq!(Sort::after_click(Some(desc(2)), 2), None);
+    // Another column starts over.
+    assert_eq!(Sort::after_click(Some(desc(1)), 2), Some(asc(2)));
+}
