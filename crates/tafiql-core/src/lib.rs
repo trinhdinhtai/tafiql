@@ -27,4 +27,7 @@ pub use statement::{classify, statement_count, StatementKind};
 pub use table::{
     BrowseMode, ColumnInfo, Key, Sort, SortDirection, TableInfo, TableRef, WindowQuery,
 };
-pub use windowed::{RowView, WindowedTable, DEFAULT_CACHED_WINDOWS, DEFAULT_WINDOW_ROWS};
+pub use windowed::{
+    FetchedWindow, RowView, WindowRequest, WindowedTable, DEFAULT_CACHED_WINDOWS,
+    DEFAULT_WINDOW_ROWS,
+};

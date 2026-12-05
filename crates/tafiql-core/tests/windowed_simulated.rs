@@ -209,3 +209,109 @@ async fn scrolling_on_continues_from_the_last_key_seen_instead_of_skipping_from_
         ]
     );
 }
+
+#[tokio::test]
+async fn a_window_can_be_fetched_while_the_table_stays_readable() {
+    let mut table = WindowedTable::open(simulated(1_000), &SimulatedSource::table())
+        .await
+        .unwrap()
+        .with_windows(10, 3);
+
+    let request = table
+        .next_request(25..27)
+        .expect("rows 25..27 are not loaded");
+    // The fetch owns everything it needs: the table is free meanwhile.
+    let fetched = request.fetch().await.unwrap();
+    assert!(table.row(25).is_none());
+    table.insert(fetched);
+
+    assert_eq!(row(&table, 25).unwrap()[0], "26");
+    assert_eq!(row(&table, 26).unwrap()[0], "27");
+    assert!(table.next_request(25..27).is_none(), "already loaded");
+}
+
+#[tokio::test]
+async fn a_window_fetched_before_the_sort_changed_is_dropped() {
+    let mut table = WindowedTable::open(simulated(1_000), &SimulatedSource::table())
+        .await
+        .unwrap()
+        .with_windows(10, 3);
+
+    let stale = table.next_request(0..5).unwrap().fetch().await.unwrap();
+    table.set_sort(Some(Sort {
+        column: 0,
+        direction: SortDirection::Descending,
+    }));
+    table.insert(stale);
+
+    assert!(
+        table.row(0).is_none(),
+        "ascending rows must not show under a descending sort"
+    );
+}
+
+/// The simulated table, but its Row Estimate is wrong.
+struct MisEstimated {
+    inner: SimulatedSource,
+    estimate: Option<u64>,
+}
+
+impl Connection for MisEstimated {
+    fn run<'a>(&'a self, sql: &'a str, row_cap: usize) -> RunFuture<'a> {
+        self.inner.run(sql, row_cap)
+    }
+    fn describe_table<'a>(&'a self, table: &'a TableRef) -> DbFuture<'a, TableInfo> {
+        Box::pin(async move {
+            let mut info = self.inner.describe_table(table).await?;
+            info.row_estimate = self.estimate;
+            Ok(info)
+        })
+    }
+    fn fetch_window<'a>(
+        &'a self,
+        table: &'a TableInfo,
+        query: &'a WindowQuery,
+    ) -> DbFuture<'a, Rows> {
+        self.inner.fetch_window(table, query)
+    }
+    fn count_rows<'a>(&'a self, table: &'a TableRef) -> DbFuture<'a, u64> {
+        self.inner.count_rows(table)
+    }
+}
+
+async fn mis_estimated(rows: u64, estimate: Option<u64>) -> WindowedTable {
+    let conn = Arc::new(MisEstimated {
+        inner: SimulatedSource::with_row_count(rows),
+        estimate,
+    });
+    WindowedTable::open(conn, &SimulatedSource::table())
+        .await
+        .unwrap()
+        .with_windows(10, 3)
+}
+
+#[tokio::test]
+async fn the_scroll_length_is_the_row_estimate_until_the_end_is_seen() {
+    let mut table = mis_estimated(100, Some(1_000)).await;
+    assert_eq!(table.scroll_len(), 1_000);
+
+    table.load(95..105).await.unwrap();
+    assert_eq!(table.scroll_len(), 100, "the end was reached: the exact length wins");
+}
+
+#[tokio::test]
+async fn the_scroll_length_grows_past_a_low_estimate_while_rows_keep_coming() {
+    let mut table = mis_estimated(1_000, Some(20)).await;
+    assert_eq!(table.scroll_len(), 20);
+
+    table.load(10..20).await.unwrap();
+    assert!(
+        table.scroll_len() > 20,
+        "the window at the estimate was full: there is more to scroll to"
+    );
+
+    let mut no_estimate = mis_estimated(1_000, None).await;
+    assert!(no_estimate.scroll_len() > 0, "unknown size still scrolls to the first window");
+    no_estimate.load(0..1).await.unwrap();
+    assert!(no_estimate.scroll_len() > 10);
+}
